@@ -1,0 +1,95 @@
+From 4bc7ea3bb4371e0019cba5761410855650aefe97 Mon Sep 17 00:00:00 2001
+From: Sridhar Kumar Ettkepalli <SridharKumar.Ettkepalli@windriver.com>
+Date: Thu, 19 Nov 2026 23:47:27 -0500
+Subject: [PATCH] Limit the time of the Kubernetes node list
+
+The Kubernetes host monitor lists nodes with no request timeout. When a
+controller fails, the kubernetes service can still route the request to
+the API server on that controller, and the connection hangs until TCP
+gives up before urllib3 retries another server. On an AIO-DX crash test
+this held one poll for about two minutes, so the failure was reported a
+poll late:
+
+  WARNING urllib3.connectionpool Retrying (Retry(total=2, ...))
+  after connection broken by 'OSError(113, 'No route to host')':
+  /api/v1/nodes?labelSelector=openstack-compute-node%3Denabled
+
+Add [kubernetes] api_request_timeout (15 s) and pass it to list_node as
+the timeout of each attempt. The client tries up to four times, so a
+dead API server now adds at most 60 s to a poll. The retry count and the
+rest of the poll are unchanged.
+
+Carried from the upstream review below while it is still under review.
+Drop this patch once a Debian Salsa masakari-monitors release contains
+the fix.
+
+Relates-to: https://review.opendev.org/c/openstack/masakari-monitors/+/1016610
+Signed-off-by: Sridhar Kumar Ettkepalli <SridharKumar.Ettkepalli@windriver.com>
+---
+ masakarimonitors/conf/kubernetes.py             |  6 ++++++
+ .../hostmonitor/kubernetes_check/manager.py     |  3 ++-
+ .../kubernetes_check/test_manager.py            | 17 +++++++++++++++++
+ 3 files changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/masakarimonitors/conf/kubernetes.py b/masakarimonitors/conf/kubernetes.py
+index 9b9359010..bee7a71f2 100644
+--- a/masakarimonitors/conf/kubernetes.py
++++ b/masakarimonitors/conf/kubernetes.py
+@@ -23,6 +23,12 @@ defined in this option are included in the monitor.
+ Example value:
+ 
+ monitoring_node_labels = "monitoring=true,compute-node=enabled,..."
++'''),
++    cfg.IntOpt('api_request_timeout',
++               default=15,
++               min=1,
++               help='''
++Seconds to wait for each attempt of the Kubernetes API node list.
+ '''),
+     cfg.BoolOpt('restore_recovered_hosts',
+                 default=False,
+diff --git a/masakarimonitors/hostmonitor/kubernetes_check/manager.py b/masakarimonitors/hostmonitor/kubernetes_check/manager.py
+index 2198bf5c3..db68447a6 100644
+--- a/masakarimonitors/hostmonitor/kubernetes_check/manager.py
++++ b/masakarimonitors/hostmonitor/kubernetes_check/manager.py
+@@ -58,7 +58,8 @@ class KubernetesCheck(driver.DriverBase):
+         """update monitoring data from k8s"""
+         LOG.debug("update monitoring data from k8s.")
+         node_list = self.kube_client.list_node(
+-            label_selector=CONF.kubernetes.monitoring_node_labels
++            label_selector=CONF.kubernetes.monitoring_node_labels,
++            _request_timeout=CONF.kubernetes.api_request_timeout
+         ).items
+ 
+         # Remove non-exist node from monitoring_data
+diff --git a/masakarimonitors/tests/unit/hostmonitor/kubernetes_check/test_manager.py b/masakarimonitors/tests/unit/hostmonitor/kubernetes_check/test_manager.py
+index b4e17ce39..b594d8c69 100644
+--- a/masakarimonitors/tests/unit/hostmonitor/kubernetes_check/test_manager.py
++++ b/masakarimonitors/tests/unit/hostmonitor/kubernetes_check/test_manager.py
+@@ -82,6 +82,23 @@ class TestKubernetesCheck(testtools.TestCase):
+         self.assertEqual(excepted_monitoring_data,
+                          self.host_monitor.monitoring_data)
+ 
++    def test_update_monitoring_data_limits_api_request_time(self):
++        with mock.patch.object(self.host_monitor.kube_client, 'list_node',
++                               return_value=V1NodeList(items=[])
++                               ) as mock_list_node:
++            self.host_monitor.update_monitoring_data()
++        mock_list_node.assert_called_once_with(label_selector=mock.ANY,
++                                               _request_timeout=15)
++
++    def test_update_monitoring_data_api_request_timeout_option(self):
++        self.CONF.set_override('api_request_timeout', 7, 'kubernetes')
++        with mock.patch.object(self.host_monitor.kube_client, 'list_node',
++                               return_value=V1NodeList(items=[])
++                               ) as mock_list_node:
++            self.host_monitor.update_monitoring_data()
++        mock_list_node.assert_called_once_with(label_selector=mock.ANY,
++                                               _request_timeout=7)
++
+     def test_update_monitoring_data_exclude_node(self):
+ 
+         mock_list_node = V1NodeList(
+-- 
+2.34.1
+

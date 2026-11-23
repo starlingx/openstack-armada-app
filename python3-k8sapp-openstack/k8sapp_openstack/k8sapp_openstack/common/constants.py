@@ -369,6 +369,33 @@ ARTIFACT_KIND_MOUNTS = "mounts"
 # Short id length in hex chars
 ARTIFACT_ID_LENGTH = 16
 
+# Image Volume subPath is a deferred capability and is always rejected
+ARTIFACT_SUBPATH_KEY = "subPath"
+
+# Consumer -> key of its values in the Cinder chart (pod.mounts, pod.env, ...)
+ARTIFACT_COMPONENT_POD_KEYS = {
+    ARTIFACT_COMPONENT_VOLUME: "cinder_volume",
+    ARTIFACT_COMPONENT_BACKUP: "cinder_backup",
+}
+
+# Destinations the chart mounts itself (cinder.utils.chart_mount_paths)
+CINDER_CHART_MOUNT_PATHS = (
+    "/tmp", "/dev", "/sys", "/run/lock", "/var/lock", "/run/cryptsetup",
+    "/mnt/host-rootfs", "/usr/local/sbin", "/etc/ceph", "/etc/cinder",
+    "/etc/iscsi", "/etc/multipath", "/etc/sudoers.d",
+    "/etc/ssl/certs/openstack-helm.crt", "/var/lib/cinder",
+)
+# Config values the chart also mounts, with their static default (a test
+# compares them). A user override replaces the default.
+CINDER_CONF_MOUNT_DEFAULTS = (
+    ("conf.cinder.oslo_concurrency.lock_path", "/var/lib/oslo-lock"),
+    ("conf.cinder.DEFAULT.state_path", "/var/lib/cinder"),
+    ("conf.cinder.DEFAULT.log_config_append", "/etc/cinder/logging.conf"),
+    ("conf.cinder.DEFAULT.backup_posix_path", "/var/lib/cinder/backup"),
+)
+# A file:// coordination backend is mounted at its path; the default is not one
+OVERRIDE_COORDINATION_BACKEND_URL = "conf.cinder.coordination.backend_url"
+
 # Volume priority
 OVERRIDE_STORAGE_PRIORITY = "storage_conf.volume_storage_class_priority"
 DEFAULT_VOLUME_PRIORITY_LIST = [

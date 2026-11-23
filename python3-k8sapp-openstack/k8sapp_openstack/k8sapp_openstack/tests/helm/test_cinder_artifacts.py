@@ -118,7 +118,10 @@ def _tarball():
         candidate = os.path.join(cache, dl_path["name"])
         if not os.path.isfile(candidate):
             try:
-                urllib.request.urlretrieve(dl_path["url"], candidate)  # nosec B310
+                # Atomic, so parallel test workers never read a partial file.
+                partial = "%s.%d" % (candidate, os.getpid())
+                urllib.request.urlretrieve(dl_path["url"], partial)  # nosec B310
+                os.replace(partial, candidate)
             except Exception:
                 return None
     if not os.path.isfile(candidate):

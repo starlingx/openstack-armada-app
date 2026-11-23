@@ -1,0 +1,4 @@
+- hosts: all
+  roles:
+    - role: ensure-helm
+      helm_version: "4.1.3"

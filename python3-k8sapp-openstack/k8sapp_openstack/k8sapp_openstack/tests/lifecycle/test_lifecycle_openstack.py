@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 
+import copy
 import os
 import shutil
 import tempfile
@@ -17,6 +18,7 @@ from sysinv.tests import base
 from sysinv.tests.db import base as dbbase
 from sysinv.tests.db import utils as dbutils
 
+from k8sapp_openstack.common import artifacts
 from k8sapp_openstack.common import constants as app_constants
 from k8sapp_openstack.common.constants import RestoreResult
 from k8sapp_openstack.lifecycle import lifecycle_openstack
@@ -3950,3 +3952,607 @@ class OpenstackRemoveCleanupLifecycleTest(dbbase.BaseHostTestCase):
             mock.Mock(), mock.Mock(), mock.Mock())
         # The LDAP step after the namespace delete is not reached.
         self.lifecycle._post_remove_ldap_actions.assert_not_called()
+
+
+UNSET = object()
+
+
+class OpenstackAppLifecycleArtifactSemanticCheckTest(dbbase.BaseHostTestCase):
+    """Pre-apply checks for storage_conf.artifacts.
+
+    The effective configuration is a dict keyed by dotted override name, so
+    each test states what the operator stored. A missing key is not a null.
+    """
+
+    VOLUME = app_constants.ARTIFACT_COMPONENT_VOLUME
+    BACKUP = app_constants.ARTIFACT_COMPONENT_BACKUP
+    IMG = "registry.local:9001/partner/sdk@sha256:" + "a" * 64
+    IMG2 = "registry.local:9001/partner/helpers@sha256:" + "b" * 64
+    ARTIFACTS = app_constants.OVERRIDE_ARTIFACTS
+    VOL_MOUNTS = "pod.mounts.cinder_volume.cinder_volume.volumeMounts"
+    VOL_VOLUMES = "pod.mounts.cinder_volume.cinder_volume.volumes"
+    EXTRA_VOLUME = app_constants.OVERRIDE_EXTRA_MOUNTS_VOLUME
+    EXTRA_BACKUP = app_constants.OVERRIDE_EXTRA_MOUNTS_BACKUP
+
+    def setUp(self):
+        super(OpenstackAppLifecycleArtifactSemanticCheckTest, self).setUp()
+        self.lifecycle = lifecycle_openstack.OpenstackAppLifecycleOperator()
+        self.config = {}
+        self.enabled = {self.VOLUME: True, self.BACKUP: True}
+        self.certs = []
+        self.cert_secret = True
+        self.app = mock.Mock()
+        self.app.name = 'wr-openstack'
+        self.log = self._patch(lifecycle_openstack, 'LOG')
+        self._patch(lifecycle_openstack.app_utils, 'get_user_override',
+                    side_effect=self._lookup)
+        # The plugin's real _get_mount_overrides, on the same configuration
+        plugin = lifecycle_openstack.cinder
+        self._patch(plugin, '_get_value_from_application',
+                    side_effect=lambda default_value, chart_name, override_name:
+                    self.config.get(override_name, default_value))
+        self._patch(plugin, 'get_storage_tls_host_cert', return_value=None)
+        self._patch(plugin, 'get_storage_tls_container_certs',
+                    side_effect=lambda: list(self.certs))
+        self._patch(plugin, 'is_storage_ca_cert_secret_available',
+                    side_effect=lambda: self.cert_secret)
+        self._patch(lifecycle_openstack.app_utils,
+                    'is_cinder_component_enabled',
+                    side_effect=lambda db, app, comp: self.enabled[comp])
+
+    def _patch(self, target, name, **kwargs):
+        patcher = mock.patch.object(target, name, **kwargs)
+        started = patcher.start()
+        self.addCleanup(patcher.stop)
+        return started
+
+    def _lookup(self, chart, name):
+        self.assertEqual(app_constants.HELM_CHART_CINDER, chart)
+        if name in self.config:
+            return True, copy.deepcopy(self.config[name])
+        return False, None
+
+    # -- helpers -----------------------------------------------------------
+
+    def python(self, image=None, **extra):
+        entry = {"source": {"image": image or self.IMG}}
+        entry.update(extra)
+        return entry
+
+    def mounts(self, *paths, **extra):
+        entry = {"source": {"image": extra.pop("image", self.IMG2)},
+                 "mounts": [{"mountPath": p} for p in paths]}
+        entry.update(extra)
+        return entry
+
+    def check(self, entries=UNSET, **config):
+        if entries is not UNSET:
+            self.config[self.ARTIFACTS] = entries
+        self.config.update(config)
+        return self.lifecycle._semantic_check_artifacts(mock.Mock(), self.app)
+
+    def raised(self, func, *args, **kwargs):
+        """Call func, expect a semantic check failure and return its text."""
+        try:
+            func(*args, **kwargs)
+        except exception.LifecycleSemanticCheckException as err:
+            return str(err)
+        self.fail("LifecycleSemanticCheckException was not raised")
+
+    def rejected(self, entries=UNSET, *fragments, **config):
+        """Run the check, expect a rejection and return its message."""
+        message = self.raised(self.check, entries, **config)
+        for fragment in fragments:
+            self.assertIn(fragment, message)
+        return message
+
+    def warnings(self):
+        return [call.args[0] % call.args[1:]
+                for call in self.log.warning.call_args_list]
+
+    def generated(self, entry):
+        """(volume, mount) the plugin generates for the first target."""
+        record = artifacts.normalize_artifacts([entry])[0]
+        built = self.lifecycle._artifact_contribution(record)
+        return built["volumes"][0], built["volumeMounts"][0]
+
+    # -- no artifacts and valid declarations -------------------------------
+
+    def test_absent_artifacts_do_nothing(self):
+        spy = self._patch(lifecycle_openstack.app_utils,
+                          'get_cinder_effective_mounts')
+        self.check()
+        spy.assert_not_called()
+        self.assertEqual([], self.warnings())
+
+    def test_empty_list_is_valid_and_reads_nothing_else(self):
+        spy = self._patch(lifecycle_openstack.app_utils,
+                          'get_cinder_effective_mounts')
+        self.check([])
+        spy.assert_not_called()
+        self.assertEqual([], self.warnings())
+
+    def test_valid_declarations_are_accepted(self):
+        valid = {
+            "image only": [self.python()],
+            "root and nested python paths": [
+                self.python(pythonPaths=[".", "opt/vendor/drivers"])],
+            "whole image": [self.mounts("/opt/partner/helpers")],
+            "backup only": [self.python(targets=["backup"])],
+            "volume only": [self.mounts("/opt/x", targets=["volume"])],
+            "repeated labels": [
+                self.python(name="driver"),
+                self.python(image=self.IMG2, name="driver")],
+            "python and mounts of one image": [
+                self.python(), self.mounts("/opt/x", image=self.IMG)],
+            "sibling destinations": [
+                self.mounts("/opt/vendor"),
+                self.mounts("/opt/vendor2", image=self.IMG)],
+            "equivalent entries": [self.mounts("/opt/x"), self.mounts("/opt/x")],
+            "same destination in different containers": [
+                self.mounts("/opt/x", targets=["volume"]),
+                self.mounts("/opt/x", image=self.IMG, targets=["backup"])],
+            "two destinations of one image": [self.mounts("/opt/a", "/opt/b")],
+        }
+        for label, entries in valid.items():
+            with self.subTest(label):
+                self.config[self.ARTIFACTS] = entries
+                self.check()
+
+    # -- schema, consumption, targets, paths -------------------------------
+
+    def test_null_is_rejected(self):
+        self.rejected(None, "storage_conf.artifacts", "null")
+        # A key that is absent is a different thing (see the no-op test).
+        self.config[self.ARTIFACTS] = None
+        self.assertRaises(exception.LifecycleSemanticCheckException,
+                          self.check)
+
+    def test_malformed_declarations_name_the_field(self):
+        base = self.python()
+        cases = [
+            ({"source": {"image": self.IMG}}, "storage_conf.artifacts"),
+            ("images", "storage_conf.artifacts"),
+            (False, "storage_conf.artifacts"),
+            (["entry"], "storage_conf.artifacts[0]"),
+            ([{}], "storage_conf.artifacts[0]"),
+            ([{"source": "x"}], "'source' must be a mapping"),
+            ([{"source": {}}], "storage_conf.artifacts[0].source.image"),
+            ([{"source": {"image": 5}}],
+             "storage_conf.artifacts[0].source.image"),
+            ([{"source": {"image": ""}}],
+             "storage_conf.artifacts[0].source.image"),
+            ([{"source": {"image": self.IMG, "registry": "x"}}],
+             "storage_conf.artifacts[0]"),
+            ([dict(base, name="")], "storage_conf.artifacts[0].name"),
+            ([dict(base, name=5)], "storage_conf.artifacts[0].name"),
+            ([dict(base, module="x")], "storage_conf.artifacts[0]"),
+            ([dict(base, id="abc")], "storage_conf.artifacts[0]"),
+            ([dict(base, mountPath="/x")], "storage_conf.artifacts[0]"),
+            ([dict(base, pythonPaths=["."], mounts=[{"mountPath": "/x"}])],
+             "cannot be combined"),
+            ([self.python(), dict(base, extra=1)],
+             "storage_conf.artifacts[1]"),
+        ]
+        for entries, fragment in cases:
+            with self.subTest(entries):
+                self.config.clear()
+                message = self.rejected(entries, fragment)
+                self.assertIn("Invalid artifact configuration", message)
+
+    def test_child_selectors_are_validated(self):
+        base = self.python()
+        python_paths = "storage_conf.artifacts[0].pythonPaths"
+        mount_item = "storage_conf.artifacts[0].mounts[0]"
+        targets = "storage_conf.artifacts[0].targets"
+        cases = [
+            (dict(base, pythonPaths=[]), python_paths),
+            (dict(base, pythonPaths=None), python_paths),
+            (dict(base, pythonPaths="opt"), python_paths),
+            (dict(base, pythonPaths=[""]), python_paths + "[0]"),
+            (dict(base, pythonPaths=["/abs"]), python_paths + "[0]"),
+            (dict(base, pythonPaths=["a:b"]), python_paths + "[0]"),
+            (dict(base, pythonPaths=["../x"]), python_paths + "[0]"),
+            (dict(base, pythonPaths=["a/../b"]), python_paths + "[0]"),
+            (dict(base, mounts=[]), "storage_conf.artifacts[0].mounts"),
+            (dict(base, mounts=None), "storage_conf.artifacts[0].mounts"),
+            (dict(base, mounts="x"), "storage_conf.artifacts[0].mounts"),
+            (dict(base, mounts=["x"]), mount_item),
+            (dict(base, mounts=[{}]), mount_item + ".mountPath"),
+            (dict(base, mounts=[{"mountPath": ""}]),
+             mount_item + ".mountPath"),
+            (dict(base, mounts=[{"mountPath": "rel/x"}]),
+             mount_item + ".mountPath"),
+            (dict(base, mounts=[{"mountPath": "/a/../b"}]),
+             mount_item + ".mountPath"),
+            (dict(base, mounts=[{"mountPath": "/a", "source": {}}]),
+             mount_item),
+            (dict(base, mounts=[{"mountPath": "/a", "targets": ["volume"]}]),
+             mount_item),
+            (dict(base, targets=[]), targets),
+            (dict(base, targets=None), targets),
+            (dict(base, targets=["api"]), targets),
+            (dict(base, targets="volume"), targets),
+        ]
+        for entry, fragment in cases:
+            with self.subTest(entry):
+                self.config.clear()
+                self.rejected([entry], fragment)
+
+    def test_subpath_is_rejected_without_a_fallback(self):
+        for value in ("bin", "", None):
+            with self.subTest(value):
+                self.config.clear()
+                entry = self.mounts("/opt/x", name="helpers")
+                entry["mounts"][0]["subPath"] = value
+                self.rejected(
+                    [entry],
+                    "storage_conf.artifacts[0].mounts[0].subPath",
+                    "deferred capability",
+                    "no whole-image fallback is performed",
+                    "[helpers]")
+
+    def test_artifact_level_subpath_is_an_unknown_key(self):
+        self.rejected([self.python(subPath="bin")],
+                      "storage_conf.artifacts[0]", "unknown key(s): subPath")
+
+    def test_name_and_id_label_conflict_errors(self):
+        first = self.mounts("/opt/x", name="first")
+        second = self.mounts("/opt/x", name="second", image=self.IMG)
+        message = self.rejected([first, second], "cinder-volume")
+        record = artifacts.normalize_artifacts([second])[0]
+        self.assertIn("storage_conf.artifacts[1] [second] (id=%s)"
+                      % record["id"], message)
+        self.assertNotIn("[first]", message)
+
+    # -- mounts between artifacts and against the configuration ------------
+
+    def test_same_destination_with_another_image_conflicts(self):
+        self.rejected(
+            [self.mounts("/opt/x"), self.mounts("/opt/x", image=self.IMG)],
+            "cinder-volume", "/opt/x", "conflict")
+
+    def test_parent_and_child_destinations_conflict(self):
+        self.rejected(
+            [self.mounts("/opt/vendor"),
+             self.mounts("/opt/vendor/bin", image=self.IMG)],
+            "overlap", "/opt/vendor/bin")
+
+    def test_overlap_inside_one_artifact(self):
+        self.rejected([self.mounts("/opt/a", "/opt/a/b")], "overlap")
+
+    def test_conflict_is_reported_for_the_container_that_has_it(self):
+        message = self.rejected(
+            [self.mounts("/opt/x", targets=["backup"]),
+             self.mounts("/opt/x/y", image=self.IMG, targets=["backup"])],
+            "cinder-backup")
+        self.assertNotIn("for cinder-volume", message)
+
+    def test_extra_mounts_conflict_only_in_their_container(self):
+        extra = {"volumeMounts": [{"name": "v", "mountPath": "/opt/x"}],
+                 "volumes": [{"name": "v", "emptyDir": {}}]}
+        self.config[self.EXTRA_VOLUME] = extra
+        self.rejected([self.mounts("/opt/x")], "cinder-volume", "/opt/x")
+        self.config.pop(self.ARTIFACTS)
+        # The same destination in the backup container is another mount table.
+        self.check([self.mounts("/opt/x", targets=["backup"])])
+
+    def test_extra_mounts_under_an_artifact_destination_conflict(self):
+        self.config[self.EXTRA_BACKUP] = {
+            "volumeMounts": [{"name": "v", "mountPath": "/opt/vendor/bin"}]}
+        self.rejected([self.mounts("/opt/vendor", targets=["backup"])],
+                      "cinder-backup", "overlap")
+
+    def test_user_pod_mounts_conflict(self):
+        self.config[self.VOL_MOUNTS] = [
+            {"name": "v", "mountPath": "/opt/vendor/bin"}]
+        self.rejected([self.mounts("/opt/vendor")], "overlap")
+
+    def test_user_pod_mounts_replace_the_extra_mounts(self):
+        """Helm replaces the list, so the extra mount is not in the Pod."""
+        self.config[self.EXTRA_VOLUME] = {
+            "volumeMounts": [{"name": "v", "mountPath": "/opt/x"}]}
+        self.config[self.VOL_MOUNTS] = [
+            {"name": "other", "mountPath": "/opt/other"}]
+        self.check([self.mounts("/opt/x")])
+
+    def test_an_equivalent_existing_mapping_is_deduplicated(self):
+        entry = self.mounts("/opt/x")
+        volume, mount = self.generated(entry)
+        self.config[self.VOL_MOUNTS] = [mount]
+        self.config[self.VOL_VOLUMES] = [volume]
+        self.check([entry])
+
+    def test_the_same_destination_with_another_option_conflicts(self):
+        entry = self.mounts("/opt/x")
+        volume, mount = self.generated(entry)
+        self.config[self.VOL_MOUNTS] = [dict(mount, readOnly=False)]
+        self.rejected([entry], "conflict", "/opt/x")
+
+    def test_volume_defined_with_another_definition_conflicts(self):
+        entry = self.mounts("/opt/x")
+        volume, _ = self.generated(entry)
+        self.config[self.VOL_VOLUMES] = [
+            {"name": volume["name"], "emptyDir": {}}]
+        self.rejected([entry], "conflicting volume definitions",
+                      volume["name"])
+
+    def test_an_equal_existing_volume_is_accepted(self):
+        entry = self.mounts("/opt/x")
+        volume, _ = self.generated(entry)
+        self.config[self.VOL_VOLUMES] = [volume]
+        self.check([entry])
+
+    def test_generated_python_mount_root_is_checked_too(self):
+        self.config[self.VOL_MOUNTS] = [{"name": "v",
+                                         "mountPath": "/opt/artifacts"}]
+        self.rejected([self.python()], "overlap", "/opt/artifacts")
+
+    def test_malformed_legacy_mount_entries_are_not_rejected(self):
+        """The chart ignores them too; they must not raise either."""
+        self.config[self.VOL_MOUNTS] = [
+            "junk", {"name": "a"}, {"name": "b", "mountPath": 5}]
+        self.config[self.VOL_VOLUMES] = ["junk", {"name": "a"}]
+        self.check([self.mounts("/opt/x")])
+
+    def test_a_user_mount_list_that_is_not_a_list_is_rejected(self):
+        self.config[self.VOL_MOUNTS] = "not-a-list"
+        self.rejected([self.python()], "cinder-volume", self.VOL_MOUNTS,
+                      "expected a list")
+        # A container that receives no artifact keeps its list untouched.
+        self.config.pop(self.ARTIFACTS)
+        self.check([self.python(targets=["backup"])])
+
+    # -- destinations the chart and the plugin mount themselves ------------
+
+    def test_chart_destinations_are_reserved(self):
+        for path in ("/etc/cinder/vendor", "/etc/cinder", "/tmp/x", "/sys",
+                     "/dev/x", "/var/lib/cinder/sub", "/etc/ceph/x",
+                     "/run/lock", "/usr/local/sbin/x", "/etc", "//etc/cinder/x"):
+            with self.subTest(path):
+                self.config.pop(self.ARTIFACTS, None)
+                self.rejected([self.mounts(path)], "mounts itself")
+
+    def test_siblings_of_chart_destinations_are_valid(self):
+        for path in ("/etc/cinder2", "/opt/vendor", "/var/lib/other",
+                     "/usr/local/bin"):
+            with self.subTest(path):
+                self.check([self.mounts(path)])
+                self.config.pop(self.ARTIFACTS)
+
+    def test_default_lock_path_is_reserved(self):
+        self.rejected([self.mounts("/var/lib/oslo-lock/x")],
+                      "mounts itself")
+
+    def test_configured_paths_replace_the_defaults(self):
+        self.config.update({
+            "conf.cinder.oslo_concurrency.lock_path": "/custom/lock",
+            "conf.cinder.DEFAULT.backup_posix_path": "/custom/backup",
+            "conf.cinder.coordination.backend_url": "file:///custom/coord"})
+        for path in ("/custom/lock/x", "/custom/backup", "/custom/coord/x"):
+            with self.subTest(path):
+                self.config.pop(self.ARTIFACTS, None)
+                self.rejected([self.mounts(path)],
+                              "mounts itself")
+        self.config.pop(self.ARTIFACTS)
+        # The static default no longer applies once the user replaced it.
+        self.check([self.mounts("/var/lib/oslo-lock/x")])
+
+    def test_other_coordination_backends_reserve_nothing(self):
+        self.config["conf.cinder.coordination.backend_url"] = \
+            "memcached://memcached:11211"
+        self.check([self.mounts("/opt/x")])
+
+    def test_plugin_conversion_mount_is_reserved(self):
+        self.rejected([self.mounts("/opt/conversion/x")],
+                      "imageconversion", "/opt/conversion")
+
+    def test_plugin_mounts_are_not_reserved_when_the_user_replaced_them(self):
+        self.config[self.VOL_MOUNTS] = []
+        self.check([self.mounts("/opt/conversion/x", targets=["volume"])])
+        # cinder-backup still gets the plugin's mounts: its list is not replaced
+        self.config.pop(self.ARTIFACTS)
+        self.rejected([self.mounts("/opt/conversion/x", targets=["backup"])],
+                      "cinder-backup", "/opt/conversion")
+
+    def test_backup_mount_point_is_reserved_only_for_backup(self):
+        self.config["conf.cinder.DEFAULT.backup_mount_point_base"] = \
+            "/data/backup"
+        self.rejected([self.mounts("/data/backup/x", targets=["backup"])],
+                      "cinder-backup", "/data/backup")
+        self.config.pop(self.ARTIFACTS)
+        self.check([self.mounts("/data/backup/x", targets=["volume"])])
+
+    def test_storage_ca_certificate_mounts_are_reserved(self):
+        self.certs = ["/usr/lib/ssl/cert.pem"]
+        self.rejected([self.mounts("/usr/lib/ssl/cert.pem")],
+                      "/usr/lib/ssl/cert.pem")
+
+    def test_certificate_path_is_free_when_the_plugin_does_not_mount_it(self):
+        self.certs = ["/usr/lib/ssl/cert.pem"]
+        self.cert_secret = False
+        self.check([self.mounts("/usr/lib/ssl/cert.pem")])
+
+    # -- PYTHONPATH --------------------------------------------------------
+
+    def test_manual_pythonpath_string_is_composed(self):
+        self.config["pod.env.cinder_volume.PYTHONPATH"] = "/opt/company/python"
+        self.check([self.python()])
+
+    def test_null_manual_pythonpath_is_accepted(self):
+        self.config["pod.env.cinder_volume.PYTHONPATH"] = None
+        self.check([self.python()])
+
+    def test_unsupported_manual_pythonpath_types_are_rejected(self):
+        for value in (["/a"], {"value": "/a"}, 5, True):
+            with self.subTest(value):
+                self.config.pop(self.ARTIFACTS, None)
+                self.rejected(
+                    [self.python()],
+                    "pod.env.cinder_volume.PYTHONPATH", "expected a string",
+                    "cinder-volume",
+                    **{"pod.env.cinder_volume.PYTHONPATH": value})
+
+    def test_backup_pythonpath_is_checked_for_backup(self):
+        self.rejected(
+            [self.python(targets=["backup"])],
+            "pod.env.cinder_backup.PYTHONPATH", "cinder-backup",
+            **{"pod.env.cinder_backup.PYTHONPATH": ["/a"]})
+
+    def test_pythonpath_is_checked_only_where_artifacts_are_delivered(self):
+        self.config["pod.env.cinder_backup.PYTHONPATH"] = ["/a"]
+        self.check([self.python(targets=["volume"])])
+        self.check([self.mounts("/opt/x", targets=["volume"])])
+        self.rejected([self.python()], "pod.env.cinder_backup.PYTHONPATH",
+                      "cinder-backup")
+
+    def test_pythonpath_of_a_disabled_consumer_is_not_checked(self):
+        self.config["pod.env.cinder_backup.PYTHONPATH"] = ["/a"]
+        self.enabled[self.BACKUP] = False
+        self.check([self.python()])
+
+    def test_pythonpath_is_not_checked_without_artifacts(self):
+        self.config["pod.env.cinder_volume.PYTHONPATH"] = ["/a"]
+        self.check()
+        self.check([])
+
+    def test_other_environment_variables_are_not_validated(self):
+        self.config["pod.env.cinder_volume.PATH"] = {"odd": ["x"]}
+        self.config["pod.env.cinder_volume.LD_LIBRARY_PATH"] = ["/a"]
+        self.check([self.python()])
+
+    # -- warnings ----------------------------------------------------------
+
+    def test_a_tag_warns_without_blocking(self):
+        self.check([self.python(image="registry.local:9001/p/x:1.0",
+                                name="driver")])
+        warnings = self.warnings()
+        self.assertEqual(1, len(warnings))
+        self.assertIn("storage_conf.artifacts[0]", warnings[0])
+        self.assertIn("[driver]", warnings[0])
+        self.assertIn("no immutable digest", warnings[0])
+        self.assertIn("registry.local:9001/p/x:1.0", warnings[0])
+
+    def test_a_bare_reference_warns_too(self):
+        self.check([self.mounts("/opt/x", image="registry.local:9001/p/x")])
+        self.assertEqual(1, len(self.warnings()))
+
+    def test_a_digest_does_not_warn(self):
+        self.check([self.python(), self.mounts("/opt/x")])
+        self.assertEqual([], self.warnings())
+
+    def test_no_enabled_selected_consumer_warns(self):
+        self.enabled = {self.VOLUME: False, self.BACKUP: False}
+        self.check([self.python(name="driver")])
+        warnings = self.warnings()
+        self.assertEqual(1, len(warnings))
+        self.assertIn("[driver]", warnings[0])
+        self.assertIn("none of the selected consumers", warnings[0])
+        self.assertIn("volume, backup", warnings[0])
+
+    def test_one_enabled_consumer_is_enough(self):
+        self.enabled = {self.VOLUME: True, self.BACKUP: False}
+        self.check([self.python()])
+        self.assertEqual([], self.warnings())
+
+    def test_explicit_target_with_its_consumer_disabled_warns(self):
+        self.enabled = {self.VOLUME: True, self.BACKUP: False}
+        self.check([self.python(targets=["backup"])])
+        warnings = self.warnings()
+        self.assertEqual(1, len(warnings))
+        self.assertIn("backup", warnings[0])
+
+    def test_each_artifact_is_judged_by_its_own_targets(self):
+        self.enabled = {self.VOLUME: True, self.BACKUP: False}
+        self.check([self.python(targets=["volume"], name="vol"),
+                    self.mounts("/opt/x", targets=["backup"], name="bak")])
+        warnings = self.warnings()
+        self.assertEqual(1, len(warnings))
+        self.assertIn("[bak]", warnings[0])
+
+    def test_structure_is_validated_even_when_nothing_is_enabled(self):
+        self.enabled = {self.VOLUME: False, self.BACKUP: False}
+        self.rejected([self.python(pythonPaths=[])], "pythonPaths")
+        self.config.pop(self.ARTIFACTS)
+        self.rejected([self.mounts("/opt/a", "/opt/a/b")], "overlap")
+
+    # -- integration with _pre_apply_check ---------------------------------
+
+    def run_pre_apply(self, storage_effect=None):
+        """Run _pre_apply_check with every other check replaced."""
+        order = []
+        original = self.lifecycle._semantic_check_artifacts
+
+        def artifact_check(dbapi, app):
+            order.append('artifacts')
+            return original(dbapi, app)
+
+        def storage_check():
+            order.append('storage')
+            if storage_effect:
+                raise storage_effect
+
+        self._patch(self.lifecycle, '_semantic_check_artifacts',
+                    side_effect=artifact_check)
+        storage = self._patch(self.lifecycle, '_semantic_check_storage_backends',
+                              side_effect=storage_check)
+        for name in ('_semantic_check_dc_system_type',
+                     '_semantic_check_vswitch_config',
+                     '_semantic_check_datanetwork_config',
+                     '_semantic_check_oidc_config',
+                     '_semantic_check_netapp_san_storageclasses'):
+            self._patch(self.lifecycle, name)
+        self._patch(lifecycle_openstack.utils.HostHelper,
+                    'get_active_controller')
+        self._patch(lifecycle_openstack.utils, 'is_host_simplex_controller',
+                    return_value=False)
+        try:
+            self.lifecycle._pre_apply_check(mock.Mock(), self.app, mock.Mock())
+        finally:
+            self.order = order
+            self.storage = storage
+
+    def test_pre_apply_check_runs_the_artifact_check_first(self):
+        self.config[self.ARTIFACTS] = [self.python()]
+        self.run_pre_apply()
+        self.assertEqual(['artifacts', 'storage'], self.order)
+
+    def test_an_invalid_declaration_blocks_before_the_backend_checks(self):
+        self.config[self.ARTIFACTS] = [self.python(pythonPaths=[])]
+        self.assertRaises(exception.LifecycleSemanticCheckException,
+                          self.run_pre_apply)
+        self.storage.assert_not_called()
+
+    def test_a_healthy_backend_cannot_downgrade_an_artifact_error(self):
+        """The backend check passes (healthy), the artifact error still
+        blocks, including for a backup-only declaration with no ESB entry."""
+        self.config[self.ARTIFACTS] = [
+            self.python(targets=["backup"], pythonPaths=["/abs"])]
+        self.assertRaises(exception.LifecycleSemanticCheckException,
+                          self.run_pre_apply)
+        self.assertEqual(['artifacts'], self.order)
+
+    def test_an_artifact_error_is_not_hidden_by_a_missing_backend(self):
+        self.config[self.ARTIFACTS] = [self.python(pythonPaths=[])]
+        message = self.raised(
+            self.run_pre_apply,
+            storage_effect=exception.LifecycleSemanticCheckException(
+                "No storage backends available"))
+        self.assertIn("pythonPaths", message)
+        self.assertNotIn("No storage backends", message)
+
+    def test_a_valid_backup_only_declaration_leaves_the_backend_check(self):
+        self.config[self.ARTIFACTS] = [self.python(targets=["backup"])]
+        message = self.raised(
+            self.run_pre_apply,
+            storage_effect=exception.LifecycleSemanticCheckException(
+                "No storage backends available"))
+        # Backend validation is separate and keeps its own result.
+        self.assertIn("No storage backends", message)
+        self.assertEqual(['artifacts', 'storage'], self.order)
+
+    def test_without_artifacts_the_other_checks_are_unchanged(self):
+        self.run_pre_apply()
+        self.assertEqual(['artifacts', 'storage'], self.order)
+        self.storage.assert_called_once_with()
+        self.assertEqual([], self.warnings())

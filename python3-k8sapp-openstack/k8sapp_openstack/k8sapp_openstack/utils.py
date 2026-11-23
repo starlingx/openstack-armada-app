@@ -39,6 +39,7 @@ from sysinv.helm import common as helm_common
 from sysinv.helm import utils as helm_utils
 import yaml
 
+from k8sapp_openstack.common import artifacts
 from k8sapp_openstack.common import constants as app_constants
 
 LOG = logging.getLogger(__name__)
@@ -101,6 +102,89 @@ def _get_value_from_application(default_value, chart_name, override_name):
         value = current if current is not None else default_value
 
     return value
+
+
+def get_user_override(chart_name, override_name):
+    """Look up a dotted key in the stored user overrides of a chart.
+
+    :returns: (found, value). Unlike _get_value_from_application, a key set
+        to null is found: Helm removes such a key from the final values.
+    """
+    db = dbapi.get_instance()
+    if db is None:
+        return False, None
+
+    app = find_openstack_app(db)
+    override = db.helm_override_get(
+        app_id=app.id,
+        name=chart_name,
+        namespace=app_constants.HELM_NS_OPENSTACK,
+    )
+    if not override.user_overrides:
+        return False, None
+
+    current = yaml.load(override.user_overrides, Loader=yaml.FullLoader)
+    for key in override_name.split("."):
+        if not isinstance(current, dict) or key not in current:
+            return False, None
+        current = current[key]
+    return True, current
+
+
+def is_cinder_component_enabled(db, app_name, component):
+    """True if the chart and manifests.deployment_<component> are enabled."""
+    if not cutils.is_chart_enabled(db, app_name,
+                                   app_constants.HELM_CHART_CINDER,
+                                   app_constants.HELM_NS_OPENSTACK):
+        return False
+    found, value = get_user_override(
+        app_constants.HELM_CHART_CINDER, "manifests.deployment_" + component)
+    return bool(value) if found else True
+
+
+def get_cinder_effective_mounts(component, plugin_mounts):
+    """Return (volume_mounts, volumes) of a consumer before artifacts.
+
+    Helm replaces lists: a pod.mounts list set by the user replaces the one
+    the plugin generates (plugin_mounts, then storage_conf.extra_mounts).
+    """
+    chart = app_constants.HELM_CHART_CINDER
+    key = app_constants.ARTIFACT_COMPONENT_POD_KEYS[component]
+    pod_mounts = "pod.mounts.%s.%s" % (key, key)
+    _, extra = get_user_override(chart, "storage_conf.extra_mounts." + key)
+    extra = extra if isinstance(extra, dict) else {}
+
+    def effective(name):
+        found, value = get_user_override(chart, "%s.%s" % (pod_mounts, name))
+        if not found:
+            extra_list = extra.get(name)
+            value = list(plugin_mounts.get(name, [])) + (
+                extra_list if isinstance(extra_list, list) else [])
+        elif value is not None and not isinstance(value, list):
+            # The chart appends artifacts to this list.
+            raise artifacts.ArtifactError(
+                "%s.%s" % (pod_mounts, name),
+                "expected a list, got %s" % type(value).__name__)
+        return [v for v in value or [] if isinstance(v, dict)]
+
+    mounts = [m for m in effective("volumeMounts")
+              if isinstance(m.get("mountPath"), str)]
+    return mounts, effective("volumes")
+
+
+def get_cinder_chart_mount_paths():
+    """Destinations the Cinder chart mounts itself, on the effective config."""
+    chart = app_constants.HELM_CHART_CINDER
+    paths = list(app_constants.CINDER_CHART_MOUNT_PATHS)
+    for name, default in app_constants.CINDER_CONF_MOUNT_DEFAULTS:
+        found, value = get_user_override(chart, name)
+        paths.append(value if found else default)
+
+    found, url = get_user_override(
+        chart, app_constants.OVERRIDE_COORDINATION_BACKEND_URL)
+    if found and isinstance(url, str) and url.startswith("file://"):
+        paths.append(url[len("file://"):])
+    return [p for p in paths if isinstance(p, str) and p]
 
 
 # Same budget and same predicate as the platform kubernetes calls, so a

@@ -1,0 +1,163 @@
+From dade91cca29ac3b0a0c466ee3e282ff2f2699ca7 Mon Sep 17 00:00:00 2001
+From: Romulo Leite <romulo.leite@windriver.com>
+Date: Mon, 30 Nov 2026 10:53:30 -0300
+Subject: [PATCH] Resolve a shared service name to the leader
+
+openstack optimize service show <name> returns HTTP 500 "Multiple rows
+were found when exactly one was required" when more than one service
+row has that name, for example on a deployment with two decision
+engines. Showing the service by ID works.
+
+A service name is not unique. Each host that runs a service registers
+its own row, and the services table is unique on (host, name, deleted)
+only. get_service_by_name ends its query with one(), and _get catches
+NoResultFound but not MultipleResultsFound, so the exception reaches
+the API as a server error.
+
+Catch MultipleResultsFound in get_service_by_name and return the
+service that ServiceMonitoringBase elects as leader: the active service
+with the lowest host. A service is active when its last heartbeat is at
+most service_down_time seconds old. When no service is active, return
+the one with the most recent heartbeat.
+Watcher Upstream change in [1]
+
+[1] https://review.opendev.org/c/openstack/watcher/+/1018060
+
+Signed-off-by: Romulo Leite <romulo.leite@windriver.com>
+---
+ watcher/db/sqlalchemy/api.py               | 37 ++++++++++++++++++++--
+ watcher/tests/unit/api/v1/test_services.py | 10 ++++++
+ watcher/tests/unit/db/test_service.py      | 36 +++++++++++++++++++++
+ 3 files changed, 81 insertions(+), 2 deletions(-)
+
+diff --git a/watcher/db/sqlalchemy/api.py b/watcher/db/sqlalchemy/api.py
+index 4f1a168e..a92db40d 100644
+--- a/watcher/db/sqlalchemy/api.py
++++ b/watcher/db/sqlalchemy/api.py
+@@ -1115,8 +1115,41 @@ class Connection(api.BaseConnection):
+             context, fieldname="id", value=service_id, eager=eager)
+ 
+     def get_service_by_name(self, context, service_name, eager=False):
+-        return self._get_service(
+-            context, fieldname="name", value=service_name, eager=eager)
++        # A service name is not unique: each host that runs a service
++        # registers its own row, for example one per decision engine
++        # replica. Only the (name, host) pair is unique.
++        try:
++            return self._get_service(
++                context, fieldname="name", value=service_name, eager=eager)
++        except exc.MultipleResultsFound:
++            return self._get_leader_service(context, service_name, eager)
++
++    def _get_leader_service(self, context, service_name, eager):
++        """Return the service ServiceMonitoringBase elects as leader.
++
++        The leader is the active service with the lowest host, so a name
++        shared by several hosts always resolves to the same service while
++        it is up. When no service is active, the one with the most recent
++        heartbeat is returned.
++        """
++        services = self.get_service_list(
++            context, filters={'name': service_name}, sort_key='id',
++            eager=eager)
++        active = [service for service in services
++                  if self._is_service_active(service)]
++        if active:
++            return min(active, key=operator.attrgetter('host'))
++        return max(services, key=self._get_last_heartbeat)
++
++    @staticmethod
++    def _get_last_heartbeat(service):
++        # Same fallback as the service status in the API and the monitors.
++        return service.last_seen_up or service.updated_at or service.created_at
++
++    def _is_service_active(self, service):
++        elapsed = timeutils.delta_seconds(
++            self._get_last_heartbeat(service), timeutils.utcnow())
++        return abs(elapsed) <= CONF.service_down_time
+ 
+     def destroy_service(self, service_id):
+         try:
+diff --git a/watcher/tests/unit/api/v1/test_services.py b/watcher/tests/unit/api/v1/test_services.py
+index 6ecbf73e..ba99e850 100644
+--- a/watcher/tests/unit/api/v1/test_services.py
++++ b/watcher/tests/unit/api/v1/test_services.py
+@@ -46,6 +46,16 @@ class TestListService(api_base.FunctionalTest):
+         self.assertEqual(service.id, response['id'])
+         self._assert_service_fields(response)
+ 
++    def test_get_one_by_name_matching_several_services(self):
++        for id_, host in ((1, 'controller-0'), (2, 'controller-1')):
++            obj_utils.create_test_service(
++                self.context, id=id_, name='watcher-decision-engine',
++                host=host)
++        response = self.get_json('/services/watcher-decision-engine')
++        self.assertEqual('watcher-decision-engine', response['name'])
++        self.assertIn(response['host'], ('controller-0', 'controller-1'))
++        self._assert_service_fields(response)
++
+     def test_get_one_soft_deleted(self):
+         service = obj_utils.create_test_service(self.context)
+         service.soft_delete()
+diff --git a/watcher/tests/unit/db/test_service.py b/watcher/tests/unit/db/test_service.py
+index 27ccd511..7a96972f 100644
+--- a/watcher/tests/unit/db/test_service.py
++++ b/watcher/tests/unit/db/test_service.py
+@@ -16,11 +16,14 @@
+ 
+ """Tests for manipulating Service via the DB API"""
+ 
++from unittest import mock
++
+ import freezegun
+ 
+ from oslo_utils import timeutils
+ 
+ from watcher.common import exception
++from watcher.db.sqlalchemy import api as dbapi
+ from watcher.tests.unit.db import base
+ from watcher.tests.unit.db import utils
+ 
+@@ -277,6 +280,39 @@ class DbServiceTestCase(base.DbTestCase):
+             self.context, created_service['name'])
+         self.assertEqual(service.name, created_service['name'])
+ 
++    def _create_services_sharing_a_name(self):
++        for id_, host in ((1, 'controller_2'), (2, 'controller_1'),
++                          (3, 'controller_3')):
++            utils.create_test_service(id=id_, name='SERVICE_NAME', host=host)
++
++    @mock.patch.object(dbapi.Connection, '_is_service_active',
++                       return_value=True)
++    def test_get_service_by_name_several_active(self, m_active):
++        self._create_services_sharing_a_name()
++        service = self.dbapi.get_service_by_name(
++            self.context, 'SERVICE_NAME')
++        self.assertEqual('controller_1', service.host)
++
++    @mock.patch.object(dbapi.Connection, '_is_service_active')
++    def test_get_service_by_name_several_one_down(self, m_active):
++        m_active.side_effect = lambda service: service.id != 2
++        self._create_services_sharing_a_name()
++        service = self.dbapi.get_service_by_name(
++            self.context, 'SERVICE_NAME')
++        self.assertEqual('controller_2', service.host)
++
++    @mock.patch.object(dbapi.Connection, '_get_last_heartbeat')
++    @mock.patch.object(dbapi.Connection, '_is_service_active',
++                       return_value=False)
++    def test_get_service_by_name_several_none_active(self, m_active,
++                                                     m_heartbeat):
++        m_heartbeat.side_effect = lambda service: {1: 1, 2: 2, 3: 3}[
++            service.id]
++        self._create_services_sharing_a_name()
++        service = self.dbapi.get_service_by_name(
++            self.context, 'SERVICE_NAME')
++        self.assertEqual('controller_3', service.host)
++
+     def test_get_service_that_does_not_exist(self):
+         self.assertRaises(exception.ServiceNotFound,
+                           self.dbapi.get_service_by_id,
+-- 
+2.43.0
+

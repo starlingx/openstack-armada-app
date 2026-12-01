@@ -445,6 +445,16 @@ conf:
     uwsgi:
       add-header: "Connection: close"
       buffer-size: 65535
+      # Horizon's glanceclient sends 1 MiB chunks (Transfer-Encoding:
+      # chunked), above uwsgi's 1 MB default chunked-input-limit. That
+      # makes Glance return 500 and leaves the image queued.
+      # 4 MiB is about 4x the client chunk size, leaving room for
+      # framing overhead, other clients and larger future chunk sizes.
+      # CLI uploads send Content-Length, are not chunked, and are not
+      # affected by this limit.
+      # Must be a quoted string: a bare number renders as 4.194304e+06
+      # and breaks the uwsgi config.
+      chunked-input-limit: "4194304"
       die-on-term: true
       enable-threads: true
       exit-on-reload: false

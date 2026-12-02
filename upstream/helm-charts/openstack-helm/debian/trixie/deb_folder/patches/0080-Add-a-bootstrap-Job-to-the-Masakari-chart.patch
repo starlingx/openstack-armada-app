@@ -20,7 +20,8 @@ host names are unique across segments and a host can move. A segment
 with enabled set to false is left as it is.
 
 A delete masakari-api refuses with 409 (the segment is recovering a
-host) is logged and left for the next run. Any other failed delete, or a
+host) is logged and left for the next run. A host that is already in
+another segment is logged and left there. Any other failed delete, or a
 host that can't be added, fails the Job, so it is retried. Any other API
 error stops the Job with the client's message. The Job waits for the
 identity and instance_ha endpoints and uses the admin credentials, as
@@ -31,21 +32,27 @@ when the pinned openstack-helm revision includes it.
 
 Relates-to: https://review.opendev.org/c/openstack/openstack-helm/+/1015467
 Signed-off-by: Sridhar Kumar Ettkepalli <SridharKumar.Ettkepalli@windriver.com>
+[ Do not fail the Job when a host is already in another segment ]
+ensure_host logs the host and leaves it where it is. Any other error
+still fails the Job. The create output is logged on success too, and a
+skipped host is logged with the segment that holds it.
+Relates-to: https://review.opendev.org/c/openstack/openstack-helm/+/1019615
+Signed-off-by: Ahmed Syed <ahmed.syed@windriver.com>
 ---
- masakari/templates/bin/_bootstrap.sh.tpl | 130 +++++++++++++++++++++++
+ masakari/templates/bin/_bootstrap.sh.tpl | 156 +++++++++++++++++++++++
  masakari/templates/configmap-bin.yaml    |   4 +
- masakari/templates/job-bootstrap.yaml    |  27 +++++
- masakari/values.yaml                     |  44 ++++++++
- 4 files changed, 205 insertions(+)
+ masakari/templates/job-bootstrap.yaml    |  27 ++++
+ masakari/values.yaml                     |  44 +++++++
+ 4 files changed, 231 insertions(+)
  create mode 100644 masakari/templates/bin/_bootstrap.sh.tpl
  create mode 100644 masakari/templates/job-bootstrap.yaml
 
 diff --git a/masakari/templates/bin/_bootstrap.sh.tpl b/masakari/templates/bin/_bootstrap.sh.tpl
 new file mode 100644
-index 0000000..2cedf8c
+index 0000000..dac693d
 --- /dev/null
 +++ b/masakari/templates/bin/_bootstrap.sh.tpl
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,156 @@
 +#!/bin/bash
 +
 +{{/*
@@ -111,20 +118,46 @@ index 0000000..2cedf8c
 +  done
 +}
 +
++# The segment that holds the host.
++segment_of() {
++  local name
++  for name in $(openstack segment list -f value -c name); do
++    if openstack segment host list "${name}" -f value -c name | grep -Fxq "$1"; then
++      echo "${name}"
++      return
++    fi
++  done
++}
++
 +# Add the host to the segment, or update its reserved flag, type and
-+# control attributes. A host that can't be added fails the Job at the end,
-+# so it is retried.
++# control attributes. A host that is already in another segment is left
++# there. Any other failure fails the Job at the end.
 +ensure_host() {
-+  local segment="$1" host="$2" reserved="$3" host_type="$4" control="$5" current
++  local segment="$1" host="$2" reserved="$3" host_type="$4" control="$5" current out holder
 +  # The client only takes True or False.
 +  [ "${reserved,,}" = true ] && reserved=True || reserved=False
 +  current=$(openstack segment host list "${segment}" -f value -c name)
 +  if ! grep -Fxq "${host}" <<< "${current}"; then
-+    openstack segment host create --reserved "${reserved}" \
-+      "${host}" "${host_type}" "${control}" "${segment}" || {
++    if ! out=$(openstack segment host create --reserved "${reserved}" \
++        "${host}" "${host_type}" "${control}" "${segment}" 2>&1); then
++      echo "${out}"
++      # Host names are unique across segments, so "already exists" means the
++      # host is in another segment. That includes a host that two segments in
++      # the overrides both list: it stays where it is, or goes to the first of
++      # them if it was free, and the others are skipped here.
++      if grep -q "already exists" <<< "${out}"; then
++        holder=$(segment_of "${host}")
++        echo "${host} is in another segment, leaving it there"
++        if [ -n "${holder}" ]; then
++          echo "${host} is in ${holder}, so it was not added to ${segment}"
++        fi
++      else
 +        echo "Could not add ${host} to ${segment}"
 +        failed=1
-+      }
++      fi
++    else
++      echo "${out}"
++    fi
 +    return
 +  fi
 +  current=$(openstack segment host show "${segment}" "${host}" -f json \

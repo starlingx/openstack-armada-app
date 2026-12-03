@@ -484,6 +484,11 @@ network:
         nginx.ingress.kubernetes.io/rewrite-target: /
         nginx.ingress.kubernetes.io/proxy-body-size: "0"
         haproxy.org/path-rewrite: /
+        # Glance on Cinder needs ~70 s to finalize an upload, longer than
+        # the 60 s nginx default, which makes nginx replay the PUT on the
+        # other replica and return 409. 3600 s also leaves room for
+        # larger images, such as the 30 GB upload that was reported.
+        nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
     external_policy_local: false
     node_port:
       enabled: false

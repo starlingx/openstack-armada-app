@@ -1,13 +1,13 @@
 ---
 debname: python-openstackclient
-debver: 9.0.0-3
+debver: 9.0.1-1
 dl_path:
-  name: python-openstackclient-debian-9.0.0-3.tar.gz
-  url: https://salsa.debian.org/openstack-team/clients/python-openstackclient/-/archive/debian/9.0.0-3/python-openstackclient-debian-9.0.0-3.tar.gz
-  md5sum: 5395644cdfdfcebdbd9550443c2c7815
-  sha256sum: d96a5a2aac3333debeb18bfef0f39c99dc2777c367956940e1eddd20ac329196
+  name: python-openstackclient-debian-9.0.1-1.tar.gz
+  url: https://salsa.debian.org/openstack-team/clients/python-openstackclient/-/archive/debian/9.0.1-1/python-openstackclient-debian-9.0.1-1.tar.gz
+  md5sum: 5079fb07e8081df1445f9bcf58a24de2
+  sha256sum: c308feb1d8700d023af7cfc6a2c420b2b3c47578f81babd63cad2d48af9ba4cc
 revision:
   dist: $STX_DIST
   GITREVCOUNT:
-    BASE_SRCREV: 25eca68b4a1bbdcfbecb3fdbe62282425f86333e
+    BASE_SRCREV: e1e1bc43eecb8c5005589d42ced41bbe0b39b2d8
     SRC_DIR: ${MY_REPO}/stx/openstack-armada-app/upstream/openstack/python-openstackclient

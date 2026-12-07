@@ -1,0 +1,30 @@
+From 517478077e57a74d181003816b0626ef4d2b77fe Mon Sep 17 00:00:00 2001
+From: Mateus Nascimento <mateus.soaresdonascimento@windriver.com>
+Date: Thu, 3 Dec 2026 21:07:49 -0300
+Subject: [PATCH] Drop python3-vigieclient from Build-Depends
+
+Debian 9.0.0-4 added python3-vigieclient to Build-Depends only to
+include it in the bash completion generated at build time. That
+package is not available in Trixie, and the build-time completion is
+already removed by the "Allow external bash completion" patch.
+
+Signed-off-by: Mateus Nascimento <mateus.soaresdonascimento@windriver.com>
+---
+ debian/control | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/debian/control b/debian/control
+index fe61fae..fbaab6b 100644
+--- a/debian/control
++++ b/debian/control
+@@ -54,7 +54,6 @@ Build-Depends-Indep:
+  python3-tempest <!nocheck>,
+  python3-testtools <!nocheck>,
+  python3-troveclient <!nodoc>,
+- python3-vigieclient,
+  python3-vmmsclient,
+  python3-watcherclient,
+  python3-wrapt,
+-- 
+2.43.0
+

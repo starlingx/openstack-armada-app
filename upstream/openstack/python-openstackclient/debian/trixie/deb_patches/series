@@ -1,2 +1,3 @@
 0001-Add-wheel-package.patch
 0002-Allow-external-bash-completion.patch
+0003-Drop-python3-vigieclient-from-Build-Depends.patch

@@ -20,7 +20,7 @@ upgrades:
     - ^25\.09.*
 
 supported_k8s_version:
-  minimum: "1.32"
+  minimum: "1.35.2"
 
 behavior:
   platform_managed_app: yes

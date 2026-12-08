@@ -10,6 +10,7 @@ from sysinv.helm import common
 
 from k8sapp_openstack.common import constants as app_constants
 from k8sapp_openstack.helm import openstack
+from k8sapp_openstack.utils import _get_value_from_application
 from k8sapp_openstack.utils import get_hosts_uuids
 
 
@@ -48,7 +49,9 @@ class MasakariHelm(openstack.OpenstackBaseHelm):
         if utils.is_aio_simplex_system(self.dbapi):
             return {'enabled': False}
 
-        hosts = sorted(host['name'] for host in get_hosts_uuids())
+        exclude = self._get_exclude_hosts()
+        hosts = sorted(host['name'] for host in get_hosts_uuids()
+                       if host['name'] not in exclude)
         return {
             'enabled': True,
             'structured': {
@@ -57,6 +60,19 @@ class MasakariHelm(openstack.OpenstackBaseHelm):
                 },
             },
         }
+
+    def _get_exclude_hosts(self):
+        """Hosts the operator keeps out of stx-compute, from user overrides."""
+        # No app or override row yet means no user override.
+        try:
+            exclude = _get_value_from_application(
+                [], self.CHART, app_constants.OVERRIDE_MASAKARI_EXCLUDE_HOSTS)
+        except (exception.HelmOverrideNotFound, exception.KubeAppNotFound):
+            return set()
+        # A malformed value is reported by the pre-apply check.
+        if not isinstance(exclude, list):
+            return set()
+        return {str(host) for host in exclude}
 
     def _get_conf_overrides(self):
         # masakari-api defaults to binding 0.0.0.0, which is unreachable on an

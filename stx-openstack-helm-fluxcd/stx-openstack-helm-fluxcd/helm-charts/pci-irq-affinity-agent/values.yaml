@@ -82,8 +82,8 @@ conf:
     keystone:
       openstack_enabled: True
       openstack_auth_protocol: http
-      openstack_auth_host: keystone.openstack.svc.cluster.local
-      openstack_auth_port: 80
+      openstack_auth_host: keystone-api.openstack.svc.cluster.local
+      openstack_auth_port: 5000
       openstack_keyring_service: CGCS
     rabbit:
       rabbit_host: rabbitmq.openstack.svc.cluster.local
@@ -111,7 +111,7 @@ conf:
     project_domain_name={{ .Values.conf.endpoints.identity.auth.admin.project_domain_name}}
     project_name={{ .Values.conf.endpoints.identity.auth.admin.project_name }}
     keyring_service={{ .Values.conf.endpoints.keystone.openstack_keyring_service }}
-    auth_url={{ .Values.conf.endpoints.keystone.openstack_auth_protocol }}://{{ .Values.conf.endpoints.keystone.openstack_auth_host }}/v3
+    auth_url={{ .Values.conf.endpoints.keystone.openstack_auth_protocol }}://{{ .Values.conf.endpoints.keystone.openstack_auth_host }}:{{ .Values.conf.endpoints.keystone.openstack_auth_port }}/v3
     {{- if .Values.manifests.certificates }}
     cacert={{ .Values.conf.endpoints.identity.auth.admin.cacert }}
     {{- end }}

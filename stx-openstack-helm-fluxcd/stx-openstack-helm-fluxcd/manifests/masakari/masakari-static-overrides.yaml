@@ -253,16 +253,34 @@ secrets:
       masakari_api:
         public: masakari-tls-public
 
+# The CronJob runs the bootstrap script every 10 minutes. A run that hangs
+# on an openstack call is stopped after active_deadline seconds, so the next
+# one can start.
+jobs:
+  bootstrap:
+    cron: "*/10 * * * *"
+    starting_deadline: 600
+    active_deadline: 600
+
 # Default failover segment. The plugin turns bootstrap on (except on AIO-SX)
-# and fills in the provisioned compute hosts. The app owns this segment:
-# with remove_unlisted_hosts, hosts added to it by hand are removed on the
-# next masakari upgrade. To use your own segments instead, set its hosts to
-# an empty list through user overrides and define the others there; the
-# hosts are removed from it before they are added elsewhere.
+# and fills in the provisioned compute hosts. The app owns this segment: the
+# Job and the CronJob put back changes made to it and remove hosts added to it
+# by hand. A host that is in another segment is left there, so make your own
+# segments with the openstack CLI, not with overrides. To stop the app
+# writing stx-compute, set stx_compute.enabled to false through user
+# overrides; an empty host list empties the segment instead.
 bootstrap:
   enabled: false
   ks_user: admin
   script: null
+  # A host Nova doesn't know yet, or a segment busy with a recovery, is
+  # retried every interval seconds for up to timeout seconds, then left to the
+  # next CronJob run. Kept short so the Job doesn't hold an apply for long.
+  # 120 s is a choice, not a measured time; the CronJob picks up anything
+  # slower.
+  retry:
+    interval: 30
+    timeout: 120
   structured:
     segments:
       stx_compute:
@@ -724,6 +742,9 @@ network:
 
 manifests:
   job_bootstrap: true
+  # Re-runs the bootstrap script every 10 minutes (jobs.bootstrap.cron), so a
+  # host Nova didn't know yet when the Job ran is still added to stx-compute.
+  cron_job_bootstrap: true
   job_ks_user: true
   job_db_sync: true
   job_db_init: true

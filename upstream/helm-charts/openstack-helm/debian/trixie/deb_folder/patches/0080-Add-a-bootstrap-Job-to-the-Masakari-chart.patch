@@ -19,40 +19,63 @@ removed. Removals run for every segment before any host is added, since
 host names are unique across segments and a host can move. A segment
 with enabled set to false is left as it is.
 
-A delete masakari-api refuses with 409 (the segment is recovering a
-host) is logged and left for the next run. A host that is already in
-another segment is logged and left there. Any other failed delete, or a
-host that can't be added, fails the Job, so it is retried. Any other API
-error stops the Job with the client's message. The Job waits for the
-identity and instance_ha endpoints and uses the admin credentials, as
-the other charts' bootstrap Jobs do. Bootstrap is off by default.
+A host that is already in a segment that is not listed is left there.
+A host Nova doesn't know yet (400) and a segment or host masakari-api
+refuses to change during a recovery (409) are retried every
+bootstrap.retry.interval seconds until bootstrap.retry.timeout seconds
+after the Job started, then left for the next run. reserved is only set
+when a host is added, since masakari-engine clears it after a
+reserved_host recovery. Any other failure fails the Job, so it is
+retried, and any other API error stops it with the client's message.
+The Job waits for the identity and instance_ha endpoints and uses the
+admin credentials, as the other charts' bootstrap Jobs do. Bootstrap is
+off by default.
 
-The change is proposed to openstack-helm. This patch must be removed
-when the pinned openstack-helm revision includes it.
+The script is in its own ConfigMap, masakari-bootstrap, so a host
+change doesn't restart the masakari pods, which hash masakari-bin. An
+optional CronJob (manifests.cron_job_bootstrap, off by default) runs the
+same script on jobs.bootstrap.cron, so what a run left for the next run
+is picked up without waiting for an upgrade. A segment or host create
+that loses to a run at the same time is fine if it exists afterwards.
+
+The Job is in openstack-helm since 1015467; the rest is proposed there
+in 1019615.
+This patch must be removed when the pinned openstack-helm revision
+includes both.
 
 Relates-to: https://review.opendev.org/c/openstack/openstack-helm/+/1015467
+Relates-to: https://review.opendev.org/c/openstack/openstack-helm/+/1019615
 Signed-off-by: Sridhar Kumar Ettkepalli <SridharKumar.Ettkepalli@windriver.com>
 [ Do not fail the Job when a host is already in another segment ]
 ensure_host logs the host and leaves it where it is. Any other error
 still fails the Job. The create output is logged on success too, and a
 skipped host is logged with the segment that holds it.
-Relates-to: https://review.opendev.org/c/openstack/openstack-helm/+/1019615
 Signed-off-by: Ahmed Syed <ahmed.syed@windriver.com>
+[ Retry busy calls, keep reserved, own ConfigMap and a CronJob ]
+Leave a host in another segment without trying the create, retry 400
+and 409 until a deadline shared by the run, only set reserved on add,
+read each segment's hosts with one host list, move the script to
+masakari-bootstrap, add the optional CronJob with a run deadline, and
+let a create lose to a run at the same time.
+Signed-off-by: Sridhar Kumar Ettkepalli <SridharKumar.Ettkepalli@windriver.com>
 ---
- masakari/templates/bin/_bootstrap.sh.tpl | 156 +++++++++++++++++++++++
- masakari/templates/configmap-bin.yaml    |   4 +
- masakari/templates/job-bootstrap.yaml    |  27 ++++
- masakari/values.yaml                     |  44 +++++++
- 4 files changed, 231 insertions(+)
+ masakari/templates/bin/_bootstrap.sh.tpl    | 220 ++++++++++++++++++++
+ masakari/templates/configmap-bootstrap.yaml |  29 +++
+ masakari/templates/cron-job-bootstrap.yaml  |  96 +++++++++
+ masakari/templates/job-bootstrap.yaml       |  28 +++
+ masakari/values.yaml                        |  75 +++++++
+ 5 files changed, 448 insertions(+)
  create mode 100644 masakari/templates/bin/_bootstrap.sh.tpl
+ create mode 100644 masakari/templates/configmap-bootstrap.yaml
+ create mode 100644 masakari/templates/cron-job-bootstrap.yaml
  create mode 100644 masakari/templates/job-bootstrap.yaml
 
 diff --git a/masakari/templates/bin/_bootstrap.sh.tpl b/masakari/templates/bin/_bootstrap.sh.tpl
 new file mode 100644
-index 0000000..dac693d
+index 0000000..6617877
 --- /dev/null
 +++ b/masakari/templates/bin/_bootstrap.sh.tpl
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,220 @@
 +#!/bin/bash
 +
 +{{/*
@@ -72,102 +95,164 @@ index 0000000..dac693d
 +set -ex
 +
 +failed=0
++retry_interval={{ .Values.bootstrap.retry.interval | default 30 }}
++deadline=$(( $(date +%s) + {{ .Values.bootstrap.retry.timeout | default 600 }} ))
++declare -A host_segment host_attrs
++
++# Run a client command. While masakari-api refuses it because a recovery is
++# using the segment or host (409), or because Nova doesn't know the host yet
++# (400), retry until the deadline, which is shared by the whole run. Returns
++# 0 on success, 2 when it gave up waiting, 1 on any other error. The output
++# of the last try is in call_out.
++call() {
++  while true; do
++    if call_out=$("$@" 2>&1); then
++      return 0
++    fi
++    echo "${call_out}"
++    if ! grep -qE "in-use to process notifications|Compute service with name .* could not be found" \
++        <<< "${call_out}"; then
++      return 1
++    fi
++    if [ "$(date +%s)" -ge "${deadline}" ]; then
++      return 2
++    fi
++    sleep "${retry_interval}"
++  done
++}
 +
 +# Create the segment, or update its recovery method and description.
 +# Lookups are plain assignments so set -e stops on an API, auth or TLS
 +# error with the client's message instead of treating it as "missing".
++# The Job and the CronJob can run at the same time, so a failed create is
++# fine if the segment exists afterwards.
 +reconcile_segment() {
-+  local segment="$1" method="$2" service_type="$3" description="$4" current
++  local segment="$1" method="$2" service_type="$3" description="$4" current rc out
 +  current=$(openstack segment list -f value -c name)
 +  if ! grep -Fxq "${segment}" <<< "${current}"; then
-+    openstack segment create ${description:+--description "${description}"} \
-+      "${segment}" "${method}" "${service_type}"
-+    return
-+  fi
-+  current=$(openstack segment show "${segment}" -f value -c recovery_method)
-+  if [ "${current}" != "${method}" ]; then
-+    openstack segment update --recovery_method "${method}" "${segment}"
-+  fi
-+  if [ -n "${description}" ]; then
-+    current=$(openstack segment show "${segment}" -f value -c description)
-+    if [ "${current}" != "${description}" ]; then
-+      openstack segment update --description "${description}" "${segment}"
-+    fi
-+  fi
-+}
-+
-+# Remove the segment's hosts that are not in the given list. masakari-api
-+# refuses the delete (409) while the segment is recovering a host; leave it
-+# for the next run. Any other failure fails the Job at the end.
-+remove_unlisted() {
-+  local segment="$1" host current out
-+  shift
-+  current=$(openstack segment host list "${segment}" -f value -c name)
-+  for host in ${current}; do
-+    if ! printf '%s\n' "$@" | grep -Fxq "${host}"; then
-+      if ! out=$(openstack segment host delete "${segment}" "${host}" 2>&1); then
-+        echo "${out}"
-+        if grep -q "409" <<< "${out}"; then
-+          echo "Could not remove ${host} from ${segment}, retrying on the next run"
-+        else
-+          echo "Could not remove ${host} from ${segment}"
-+          failed=1
-+        fi
-+      fi
-+    fi
-+  done
-+}
-+
-+# The segment that holds the host.
-+segment_of() {
-+  local name
-+  for name in $(openstack segment list -f value -c name); do
-+    if openstack segment host list "${name}" -f value -c name | grep -Fxq "$1"; then
-+      echo "${name}"
-+      return
-+    fi
-+  done
-+}
-+
-+# Add the host to the segment, or update its reserved flag, type and
-+# control attributes. A host that is already in another segment is left
-+# there. Any other failure fails the Job at the end.
-+ensure_host() {
-+  local segment="$1" host="$2" reserved="$3" host_type="$4" control="$5" current out holder
-+  # The client only takes True or False.
-+  [ "${reserved,,}" = true ] && reserved=True || reserved=False
-+  current=$(openstack segment host list "${segment}" -f value -c name)
-+  if ! grep -Fxq "${host}" <<< "${current}"; then
-+    if ! out=$(openstack segment host create --reserved "${reserved}" \
-+        "${host}" "${host_type}" "${control}" "${segment}" 2>&1); then
++    if ! out=$(openstack segment create ${description:+--description "${description}"} \
++        "${segment}" "${method}" "${service_type}" 2>&1); then
 +      echo "${out}"
-+      # Host names are unique across segments, so "already exists" means the
-+      # host is in another segment. That includes a host that two segments in
-+      # the overrides both list: it stays where it is, or goes to the first of
-+      # them if it was free, and the others are skipped here.
-+      if grep -q "already exists" <<< "${out}"; then
-+        holder=$(segment_of "${host}")
-+        echo "${host} is in another segment, leaving it there"
-+        if [ -n "${holder}" ]; then
-+          echo "${host} is in ${holder}, so it was not added to ${segment}"
-+        fi
-+      else
-+        echo "Could not add ${host} to ${segment}"
-+        failed=1
-+      fi
++      current=$(openstack segment list -f value -c name)
++      grep -Fxq "${segment}" <<< "${current}" || exit 1
++      echo "${segment} was created by another run"
 +    else
 +      echo "${out}"
 +    fi
 +    return
 +  fi
-+  current=$(openstack segment host show "${segment}" "${host}" -f json \
-+    -c reserved -c type -c control_attributes)
++  current=$(openstack segment show "${segment}" -f json -c recovery_method -c description)
 +  current=$(python3 -c \
-+    'import json,sys; h=json.load(sys.stdin); print("%s|%s|%s" % (str(h["reserved"]).lower(), h["type"], h["control_attributes"]))' \
++    'import json,sys; s=json.load(sys.stdin); print("%s|%s" % (s["recovery_method"], s["description"] or ""))' \
 +    <<< "${current}")
-+  if [ "${current}" != "${reserved,,}|${host_type}|${control}" ]; then
-+    openstack segment host update --reserved "${reserved}" --type "${host_type}" \
-+      --control_attributes "${control}" "${segment}" "${host}"
++  if [ "${current%%|*}" != "${method}" ] || { [ -n "${description}" ] && [ "${current#*|}" != "${description}" ]; }; then
++    rc=0
++    call openstack segment update --recovery_method "${method}" \
++      ${description:+--description "${description}"} "${segment}" || rc=$?
++    if [ "${rc}" -eq 2 ]; then
++      echo "${segment} is in use by a recovery, updating it on the next run"
++    elif [ "${rc}" -ne 0 ]; then
++      exit 1
++    fi
++  fi
++}
++
++# Remove the segment's hosts that are not in the given list. A delete that
++# masakari-api refuses while the segment is recovering a host is retried
++# until the deadline, then left for the next run. Any other failure fails
++# the Job at the end.
++remove_unlisted() {
++  local segment="$1" host current rc
++  shift
++  current=$(openstack segment host list "${segment}" -f value -c name)
++  for host in ${current}; do
++    if ! printf '%s\n' "$@" | grep -Fxq "${host}"; then
++      rc=0
++      call openstack segment host delete "${segment}" "${host}" || rc=$?
++      if [ "${rc}" -eq 2 ]; then
++        echo "Could not remove ${host} from ${segment}, retrying on the next run"
++      elif [ "${rc}" -ne 0 ]; then
++        echo "Could not remove ${host} from ${segment}"
++        failed=1
++      fi
++    fi
++  done
++}
++
++# Record which segment each host is in, with its type and control
++# attributes, from one host list per segment, so a host that needs no
++# change costs no call. Host names are unique across segments, so a host
++# can be in at most one.
++load_host_segments() {
++  local segments uuid name hosts host attrs
++  segments=$(openstack segment list -f json -c uuid -c name)
++  segments=$(python3 -c \
++    'import json,sys; [print("%s %s" % (s["uuid"], s["name"])) for s in json.load(sys.stdin)]' \
++    <<< "${segments}")
++  while read -r uuid name; do
++    [ -n "${uuid}" ] || continue
++    hosts=$(openstack segment host list "${uuid}" -f json \
++      -c name -c type -c control_attributes)
++    hosts=$(python3 -c \
++      'import json,sys; [print("%s %s|%s" % (h["name"], h["type"], h["control_attributes"])) for h in json.load(sys.stdin)]' \
++      <<< "${hosts}")
++    while read -r host attrs; do
++      [ -n "${host}" ] || continue
++      host_segment["${host}"]="${name}"
++      host_attrs["${host}"]="${attrs}"
++    done <<< "${hosts}"
++  done <<< "${segments}"
++}
++
++# Add the host to the segment, or update its type and control attributes.
++# A host in another segment is left there, since the operator put it there.
++# reserved is only set when the host is added: after a reserved_host
++# recovery masakari-engine clears it on the host it evacuated to, and
++# setting it again would offer a host that now runs instances as a spare.
++# A host Nova doesn't know yet is retried until the deadline, then left for
++# the next run. Any other failure fails the Job at the end.
++ensure_host() {
++  local segment="$1" host="$2" reserved="$3" host_type="$4" control="$5" current rc
++  # The client only takes True or False.
++  [ "${reserved,,}" = true ] && reserved=True || reserved=False
++  current="${host_segment[${host}]:-}"
++  if [ -n "${current}" ] && [ "${current}" != "${segment}" ]; then
++    echo "${host} is in segment ${current}, leaving it there"
++    return
++  fi
++  if [ -z "${current}" ]; then
++    rc=0
++    call openstack segment host create --reserved "${reserved}" \
++      "${host}" "${host_type}" "${control}" "${segment}" || rc=$?
++    if [ "${rc}" -eq 0 ]; then
++      echo "${call_out}"
++      host_segment["${host}"]="${segment}"
++    elif [ "${rc}" -eq 2 ]; then
++      echo "Could not add ${host} yet (Nova doesn't know it, or ${segment} is busy), adding it on the next run"
++    elif openstack segment host list "${segment}" -f value -c name |
++        grep -Fxq "${host}"; then
++      # Added by the Job or the CronJob running at the same time.
++      host_segment["${host}"]="${segment}"
++      echo "${host} was added to ${segment} by another run"
++    elif grep -q "already exists" <<< "${call_out}"; then
++      # Added to another segment since the hosts were read.
++      echo "${host} is in another segment, leaving it there"
++    else
++      echo "Could not add ${host} to ${segment}"
++      failed=1
++    fi
++    return
++  fi
++  if [ "${host_attrs[${host}]:-}" != "${host_type}|${control}" ]; then
++    rc=0
++    call openstack segment host update --type "${host_type}" \
++      --control_attributes "${control}" "${segment}" "${host}" || rc=$?
++    if [ "${rc}" -eq 2 ]; then
++      echo "${host} is in use by a recovery, updating it on the next run"
++    elif [ "${rc}" -ne 0 ]; then
++      echo "Could not update ${host} in ${segment}"
++      failed=1
++    fi
 +  fi
 +}
 +
@@ -175,6 +260,7 @@ index 0000000..dac693d
 +
 +# Segments first, then removals across all segments, then additions, so a
 +# host can move between segments (host names are unique across segments).
++# Where each host is is read after the removals.
 +{{- range $key, $segment := $segments }}
 +{{- if ne (toString $segment.enabled) "false" }}
 +reconcile_segment {{ $segment.name | default $key | quote }} \
@@ -191,6 +277,7 @@ index 0000000..dac693d
 +{{- end }}
 +{{- end }}
 +
++load_host_segments
 +{{- range $key, $segment := $segments }}
 +{{- if ne (toString $segment.enabled) "false" }}
 +{{- $name := $segment.name | default $key }}
@@ -209,25 +296,149 @@ index 0000000..dac693d
 +{{ .Values.bootstrap.script | default "" }}
 +
 +exit ${failed}
-diff --git a/masakari/templates/configmap-bin.yaml b/masakari/templates/configmap-bin.yaml
-index 837af84..f5eb25a 100644
---- a/masakari/templates/configmap-bin.yaml
-+++ b/masakari/templates/configmap-bin.yaml
-@@ -49,4 +49,8 @@ data:
- {{ tuple "bin/_masakari-introspective-instance-monitor.sh.tpl" . | include "helm-toolkit.utils.template" | indent 4 }}
-   masakari-monitors-init.sh: |
- {{ tuple "bin/_masakari-monitors-init.sh.tpl" . | include "helm-toolkit.utils.template" | indent 4 }}
-+{{- if .Values.bootstrap.enabled }}
+diff --git a/masakari/templates/configmap-bootstrap.yaml b/masakari/templates/configmap-bootstrap.yaml
+new file mode 100644
+index 0000000..0057d44
+--- /dev/null
++++ b/masakari/templates/configmap-bootstrap.yaml
+@@ -0,0 +1,29 @@
++{{/*
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++   http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/}}
++
++{{- /*
++The bootstrap script has the segment hosts in it, so it is kept out of
++masakari-bin: the masakari pods hash that ConfigMap, and a host change would
++restart them all, including an engine in the middle of a recovery.
++*/}}
++{{- if and .Values.manifests.job_bootstrap .Values.bootstrap.enabled }}
++---
++apiVersion: v1
++kind: ConfigMap
++metadata:
++  name: masakari-bootstrap
++data:
 +  bootstrap.sh: |
 +{{ tuple "bin/_bootstrap.sh.tpl" . | include "helm-toolkit.utils.template" | indent 4 }}
 +{{- end }}
- {{- end }}
+diff --git a/masakari/templates/cron-job-bootstrap.yaml b/masakari/templates/cron-job-bootstrap.yaml
+new file mode 100644
+index 0000000..9cc4648
+--- /dev/null
++++ b/masakari/templates/cron-job-bootstrap.yaml
+@@ -0,0 +1,96 @@
++{{/*
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++   http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/}}
++
++{{- /*
++Runs the bootstrap script on a schedule, next to the hook Job, so a host or
++segment the Job left for the next run (Nova didn't know the host yet, or a
++recovery was using the segment) is picked up without waiting for the next
++upgrade. It uses the script and host list of the last upgrade.
++*/}}
++{{- if and .Values.manifests.cron_job_bootstrap .Values.manifests.job_bootstrap .Values.bootstrap.enabled }}
++{{- $envAll := . }}
++{{- $serviceAccountName := "masakari-bootstrap-cron" }}
++{{ tuple $envAll "bootstrap" $serviceAccountName | include "helm-toolkit.snippets.kubernetes_pod_rbac_serviceaccount" }}
++---
++apiVersion: batch/v1
++kind: CronJob
++metadata:
++  name: masakari-bootstrap
++  annotations:
++    {{ tuple $envAll | include "helm-toolkit.snippets.release_uuid" }}
++spec:
++  schedule: {{ .Values.jobs.bootstrap.cron | quote }}
++  successfulJobsHistoryLimit: {{ .Values.jobs.bootstrap.history.success }}
++  failedJobsHistoryLimit: {{ .Values.jobs.bootstrap.history.failed }}
++  {{- if .Values.jobs.bootstrap.starting_deadline }}
++  startingDeadlineSeconds: {{ .Values.jobs.bootstrap.starting_deadline }}
++  {{- end }}
++  concurrencyPolicy: Forbid
++  jobTemplate:
++    metadata:
++      labels:
++{{ tuple $envAll "masakari" "bootstrap-cron" | include "helm-toolkit.snippets.kubernetes_metadata_labels" | indent 8 }}
++    spec:
++      # A failed run is not retried in place; the next scheduled run tries again.
++      backoffLimit: 0
++      {{- if .Values.jobs.bootstrap.active_deadline }}
++      activeDeadlineSeconds: {{ .Values.jobs.bootstrap.active_deadline }}
++      {{- end }}
++      template:
++        metadata:
++          labels:
++{{ tuple $envAll "masakari" "bootstrap-cron" | include "helm-toolkit.snippets.kubernetes_metadata_labels" | indent 12 }}
++        spec:
++{{ tuple "bootstrap" $envAll | include "helm-toolkit.snippets.kubernetes_pod_priority_class" | indent 10 }}
++{{ tuple "bootstrap" $envAll | include "helm-toolkit.snippets.kubernetes_pod_runtime_class" | indent 10 }}
++          serviceAccountName: {{ $serviceAccountName }}
++          restartPolicy: Never
++          {{ tuple $envAll "bootstrap" | include "helm-toolkit.snippets.kubernetes_image_pull_secrets" | indent 10 }}
++          nodeSelector:
++            {{ .Values.labels.job.node_selector_key }}: {{ .Values.labels.job.node_selector_value }}
++{{- if .Values.pod.tolerations.masakari.enabled }}
++{{ tuple $envAll "masakari" | include "helm-toolkit.snippets.kubernetes_tolerations" | indent 10 }}
++{{- end }}
++          initContainers:
++{{ tuple $envAll "bootstrap" list | include "helm-toolkit.snippets.kubernetes_entrypoint_init_container" | indent 12 }}
++          containers:
++            - name: bootstrap
++{{ tuple $envAll "bootstrap" | include "helm-toolkit.snippets.image" | indent 14 }}
++{{ tuple $envAll $envAll.Values.pod.resources.jobs.bootstrap | include "helm-toolkit.snippets.kubernetes_resources" | indent 14 }}
++              env:
++{{- $env := dict "ksUserSecret" (index $envAll.Values.secrets.identity $envAll.Values.bootstrap.ks_user) "useCA" false }}
++{{- include "helm-toolkit.snippets.keystone_openrc_env_vars" $env | indent 16 }}
++              command:
++                - /bin/bash
++                - -c
++                - /tmp/bootstrap.sh
++              volumeMounts:
++                - name: pod-tmp
++                  mountPath: /tmp
++                # A subPath mount isn't refreshed, so a run that started
++                # before an upgrade finishes with the old host list. With
++                # remove_unlisted_hosts it can undo a change the new Job just
++                # made; the next run puts it right.
++                - name: bootstrap-sh
++                  mountPath: /tmp/bootstrap.sh
++                  subPath: bootstrap.sh
++                  readOnly: true
++          volumes:
++            - name: pod-tmp
++              emptyDir: {}
++            - name: bootstrap-sh
++              configMap:
++                name: masakari-bootstrap
++                defaultMode: 0555
++{{- end }}
 diff --git a/masakari/templates/job-bootstrap.yaml b/masakari/templates/job-bootstrap.yaml
 new file mode 100644
-index 0000000..9aa13a4
+index 0000000..3a68650
 --- /dev/null
 +++ b/masakari/templates/job-bootstrap.yaml
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,28 @@
 +{{/*
 +Licensed under the Apache License, Version 2.0 (the "License");
 +you may not use this file except in compliance with the License.
@@ -249,6 +460,7 @@ index 0000000..9aa13a4
 +
 +{{- if and .Values.manifests.job_bootstrap .Values.bootstrap.enabled }}
 +{{- $bootstrapJob := dict "envAll" . "serviceName" "masakari" "keystoneUser" .Values.bootstrap.ks_user -}}
++{{- $_ := set $bootstrapJob "configMapBin" "masakari-bootstrap" }}
 +{{- $_ := set $bootstrapJob "jobAnnotations" (include "metadata.annotations.job.bootstrap" . | fromYaml) }}
 +{{- if .Values.pod.tolerations.masakari.enabled -}}
 +{{- $_ := set $bootstrapJob "tolerationsEnabled" true -}}
@@ -256,7 +468,7 @@ index 0000000..9aa13a4
 +{{ $bootstrapJob | include "helm-toolkit.manifests.job_bootstrap" }}
 +{{- end }}
 diff --git a/masakari/values.yaml b/masakari/values.yaml
-index 59d2c3b..616605e 100644
+index 59d2c3b..048560d 100644
 --- a/masakari/values.yaml
 +++ b/masakari/values.yaml
 @@ -13,6 +13,7 @@
@@ -267,22 +479,49 @@ index 59d2c3b..616605e 100644
      db_init: quay.io/airshipit/openstack-client:2025.1-ubuntu_noble
      db_sync: quay.io/airshipit/masakari:2025.1-ubuntu_noble
      db_drop: quay.io/airshipit/openstack-client:2025.1-ubuntu_noble
-@@ -249,6 +250,35 @@ secrets:
+@@ -249,6 +250,62 @@ secrets:
        masakari_api:
          public: masakari-tls-public
  
++jobs:
++  # A run takes at most bootstrap.retry.timeout plus the calls after it, and
++  # concurrencyPolicy is Forbid, so a run still going skips the next one.
++  # A run makes a few calls per segment plus one for each host it adds,
++  # changes or removes, so it doesn't grow with hosts that need no change.
++  # active_deadline stops a run whose openstack call hangs, so the next
++  # scheduled run can start; keep it above bootstrap.retry.timeout.
++  bootstrap:
++    cron: "*/10 * * * *"
++    starting_deadline: 600
++    active_deadline: 900
++    history:
++      success: 1
++      failed: 1
++
 +bootstrap:
 +  enabled: false
 +  ks_user: admin
 +  script: null
++  # The Job retries a host Nova doesn't know yet (400) and a segment or host
++  # that masakari-api refuses to change during a recovery (409) every
++  # interval seconds, until timeout seconds after the Job started. Then it
++  # leaves them for the next run. These are not measured times: raise
++  # timeout if new hosts regularly take longer to register with Nova and
++  # the CronJob is off.
++  retry:
++    interval: 30
++    timeout: 600
 +  # Failover segments the bootstrap Job keeps in place, keyed by any name.
 +  # Each segment is created if missing, and its recovery_method and
 +  # description are updated when they change. Hosts are names, or maps with
 +  # name, reserved, type and control_attributes. A host missing from the
-+  # segment is added and its attributes are kept in line. With
-+  # remove_unlisted_hosts, a segment host that is not listed is removed.
-+  # A segment with enabled: false is left as it is. Host names are unique
-+  # across segments, so to move a host, list it in its new segment and set
++  # segment is added, and its type and control_attributes are kept in line.
++  # reserved is only set when the host is added, since masakari-engine
++  # clears it after a reserved_host recovery. A host that is already in
++  # another segment is left there. With remove_unlisted_hosts, a
++  # segment host that is not listed is removed. A segment with
++  # enabled: false is left as it is. Host names are unique across segments,
++  # so to move a host, list it in its new segment and set
 +  # remove_unlisted_hosts on the old one.
 +  structured:
 +    segments: {}
@@ -303,7 +542,7 @@ index 59d2c3b..616605e 100644
  dependencies:
    static:
      masakari_api:
-@@ -293,6 +323,12 @@ dependencies:
+@@ -293,6 +350,12 @@ dependencies:
        services:
          - endpoint: internal
            service: identity
@@ -316,7 +555,7 @@ index 59d2c3b..616605e 100644
  
  pod:
    tolerations:
-@@ -552,6 +588,13 @@ pod:
+@@ -552,6 +615,13 @@ pod:
          limits:
            memory: "1024Mi"
            cpu: "2000m"
@@ -330,11 +569,15 @@ index 59d2c3b..616605e 100644
  conf:
    paste:
      composite:masakari_api:
-@@ -650,6 +693,7 @@ network:
+@@ -650,6 +720,11 @@ network:
      external_policy_local: false
  
  manifests:
 +  job_bootstrap: true
++  # -- Also run the bootstrap script on the jobs.bootstrap.cron schedule, so
++  ## hosts and segments the Job left for the next run are picked up without
++  ## an upgrade. Only rendered when job_bootstrap and bootstrap.enabled are set.
++  cron_job_bootstrap: false
    job_ks_user: true
    job_db_sync: true
    job_db_init: true

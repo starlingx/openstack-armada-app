@@ -557,8 +557,12 @@ class NovaHelm(openstack.OpenstackBaseHelm):
             libvirt_config.update({'images_type': 'default'})
 
     def _is_numa_aware_vswitch_enabled(self, host):
+        label_key = getattr(common, 'LABEL_NUMA_AWARE_VSWITCH', None)
+        if label_key is None:
+            return False
+
         for label in self.labels_by_hostid.get(host.id, []):
-            if (label.label_key == common.LABEL_NUMA_AWARE_VSWITCH and
+            if (label.label_key == label_key and
                     label.label_value == common.LABEL_VALUE_ENABLED):
                 return True
         return False

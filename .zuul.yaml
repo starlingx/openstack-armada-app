@@ -33,8 +33,10 @@
       - starlingx/fault
       - starlingx/utilities
       - starlingx/root
+    pre-run: playbooks/install-helm.yaml
     files:
         - python3-k8sapp-openstack/k8sapp_openstack/*
+        - upstream/helm-charts/openstack-helm/.*
     vars:
         tox_envlist: py39
         python_version: 3.9

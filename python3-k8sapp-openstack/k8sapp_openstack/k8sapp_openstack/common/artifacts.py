@@ -18,6 +18,7 @@ at render time.
 import hashlib
 import json
 import posixpath
+import re
 
 from k8sapp_openstack.common import constants as app_constants
 
@@ -63,6 +64,17 @@ def _reject_traversal(path, config_path, name=None):
         raise ArtifactError(
             config_path,
             "parent traversal ('..') is not allowed in path %r" % path,
+            name=name)
+
+
+def _reject_subpath(container, config_path, name=None):
+    """Reject any subPath, even an empty or null one: it is never dropped."""
+    key = app_constants.ARTIFACT_SUBPATH_KEY
+    if key in container:
+        raise ArtifactError(
+            "%s.%s" % (config_path, key),
+            "Image Volume subPath is a deferred capability and is not "
+            "supported; no whole-image fallback is performed. Remove it",
             name=name)
 
 
@@ -170,6 +182,8 @@ def _validate_mounts(mounts, config_path, name=None):
         if not isinstance(item, dict):
             raise ArtifactError(
                 item_path, "mount item must be a mapping", name=name)
+
+        _reject_subpath(item, item_path, name)
 
         unknown = set(item) - app_constants.ARTIFACT_MOUNT_ALLOWED_KEYS
         if unknown:
@@ -355,6 +369,11 @@ def normalize_artifacts(entries):
     return records
 
 
+def is_digest_pinned(image):
+    """True if the image is referenced by an immutable sha256/sha512 digest."""
+    return bool(re.search(r"@sha(256:[0-9a-f]{64}|512:[0-9a-f]{128})$", image))
+
+
 def artifact_resource_name(artifact_id):
     """Return the generated Kubernetes resource name for an artifact id."""
     return app_constants.ARTIFACT_RESOURCE_NAME_PREFIX + artifact_id
@@ -375,6 +394,19 @@ def make_image_volume(record):
             "pullPolicy": app_constants.ARTIFACT_IMAGE_PULL_POLICY,
         },
     }
+
+
+def check_reserved_destinations(volume_mounts, reserved_paths):
+    """Reject a mount that equals, contains or sits below a reserved path."""
+    for mount in volume_mounts:
+        path = mount["mountPath"]
+        for reserved in reserved_paths:
+            if _parent_or_equal(reserved, path) or \
+                    _parent_or_equal(path, reserved):
+                raise ArtifactError(
+                    _artifacts_root(),
+                    "artifact mountPath %r overlaps %r, which the chart "
+                    "mounts itself" % (path, reserved))
 
 
 def _parent_or_equal(a, b):
@@ -412,7 +444,8 @@ def _mounts_conflict(existing, candidate):
     return None
 
 
-def compose_component_delivery(contributions, existing_mounts=None):
+def compose_component_delivery(contributions, existing_mounts=None,
+                               existing_volumes=None):
     """Combine delivery contributions for one component.
 
     :param contributions: ordered per-artifact dicts with optional volumes,
@@ -420,12 +453,15 @@ def compose_component_delivery(contributions, existing_mounts=None):
         combines.
     :param existing_mounts: volumeMounts already on the container, used to check
         for conflicts. Defaults to none.
+    :param existing_volumes: volumes already defined, checked like the
+        artifact volumes and not emitted again. Defaults to none.
     :returns: dict with combined volumes, volumeMounts and python_paths.
         Duplicates are dropped; first-seen python path order is kept.
     :raises ArtifactError: on a mount conflict or a conflicting volume.
     """
     volumes = []
-    volumes_by_name = {}
+    volumes_by_name = {v["name"]: v for v in existing_volumes or []
+                       if isinstance(v, dict) and "name" in v}
     volume_mounts = []
     python_paths = []
     seen_python = set()

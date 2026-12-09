@@ -446,3 +446,107 @@ class ComposeTestCase(testtools.TestCase):
         self.assertRaises(
             artifacts.ArtifactError,
             artifacts.compose_component_delivery, [c1, c2])
+
+
+class SubPathRejectionTestCase(testtools.TestCase):
+
+    def assert_rejected(self, entry, field):
+        error = self.assertRaises(
+            artifacts.ArtifactError, artifacts.normalize_artifacts, [entry])
+        self.assertEqual(field, error.config_path)
+        self.assertIn("deferred capability", str(error))
+        self.assertIn("no whole-image fallback is performed", str(error))
+        return error
+
+    def test_mount_subpath_is_rejected_whatever_its_value(self):
+        for value in ("bin", "", None):
+            self.assert_rejected(
+                {"source": {"image": IMG_A},
+                 "mounts": [{"mountPath": "/opt/x", "subPath": value}]},
+                "storage_conf.artifacts[0].mounts[0].subPath")
+
+    def test_the_item_index_and_the_label_are_reported(self):
+        error = self.assert_rejected(
+            {"name": "helpers", "source": {"image": IMG_A},
+             "mounts": [{"mountPath": "/opt/x"},
+                        {"mountPath": "/opt/y", "subPath": "bin"}]},
+            "storage_conf.artifacts[0].mounts[1].subPath")
+        self.assertEqual("helpers", error.name)
+
+    def test_artifact_level_subpath_is_an_unknown_key(self):
+        error = self.assertRaises(
+            artifacts.ArtifactError, artifacts.normalize_artifacts,
+            [{"source": {"image": IMG_A}, "subPath": "bin"}])
+        self.assertEqual("storage_conf.artifacts[0]", error.config_path)
+        self.assertIn("unknown key(s): subPath", str(error))
+
+    def test_it_wins_over_other_unknown_keys(self):
+        self.assert_rejected(
+            {"source": {"image": IMG_A},
+             "mounts": [{"mountPath": "/opt/x", "subPath": "b", "x": 1}]},
+            "storage_conf.artifacts[0].mounts[0].subPath")
+
+
+class DigestPinningTestCase(testtools.TestCase):
+
+    def test_digests_are_pinned(self):
+        for image in ("registry.local:9001/p/x@sha256:" + "a" * 64,
+                      "registry.local:9001/p/x:1.0@sha256:" + "a" * 64,
+                      "x@sha512:" + "b" * 128):
+            self.assertTrue(artifacts.is_digest_pinned(image), image)
+
+    def test_tags_and_malformed_digests_are_not(self):
+        for image in ("registry.local:9001/p/x",
+                      "registry.local:9001/p/x:1.0",
+                      "registry.local:9001/p/x@sha256:00",
+                      "registry.local:9001/p/x@sha256:" + "g" * 64,
+                      "registry.local:9001/p/x@sha256:" + "a" * 32,
+                      "registry.local:9001/p/x@sha256:" + "a" * 64 + "x",
+                      "registry.local:9001/p/x@" + "a" * 64):
+            self.assertFalse(artifacts.is_digest_pinned(image), image)
+
+
+class ExistingVolumesTestCase(testtools.TestCase):
+
+    VOLUME = {"name": "artifact-x", "image": {"reference": IMG_A}}
+    CONTRIBUTION = {"volumes": [VOLUME], "volumeMounts": [
+        {"name": "artifact-x", "mountPath": "/opt/x", "readOnly": True}]}
+
+    def test_without_existing_volumes_the_result_is_unchanged(self):
+        composed = artifacts.compose_component_delivery([self.CONTRIBUTION])
+        self.assertEqual([self.VOLUME], composed["volumes"])
+
+    def test_an_equal_existing_volume_is_not_emitted_again(self):
+        composed = artifacts.compose_component_delivery(
+            [self.CONTRIBUTION], existing_volumes=[dict(self.VOLUME)])
+        self.assertEqual([], composed["volumes"])
+        self.assertEqual(1, len(composed["volumeMounts"]))
+
+    def test_the_same_name_with_another_definition_conflicts(self):
+        error = self.assertRaises(
+            artifacts.ArtifactError, artifacts.compose_component_delivery,
+            [self.CONTRIBUTION],
+            existing_volumes=[{"name": "artifact-x", "emptyDir": {}}])
+        self.assertIn("artifact-x", str(error))
+
+    def test_other_names_and_malformed_entries_are_ignored(self):
+        composed = artifacts.compose_component_delivery(
+            [self.CONTRIBUTION],
+            existing_volumes=[{"name": "other", "emptyDir": {}}, "junk", {}])
+        self.assertEqual([self.VOLUME], composed["volumes"])
+
+
+class ReservedDestinationsTestCase(testtools.TestCase):
+
+    def _check(self, path, reserved):
+        artifacts.check_reserved_destinations([{"mountPath": path}], reserved)
+
+    def test_equal_child_and_parent_conflict(self):
+        for path in ("/etc/cinder", "/etc/cinder/x", "/etc"):
+            error = self.assertRaises(
+                artifacts.ArtifactError, self._check, path, ["/etc/cinder"])
+            self.assertIn(path, str(error))
+
+    def test_siblings_and_unrelated_paths_are_valid(self):
+        for path in ("/etc/cinder2", "/opt/vendor", "/etcx"):
+            self._check(path, ["/etc/cinder", "/tmp"])

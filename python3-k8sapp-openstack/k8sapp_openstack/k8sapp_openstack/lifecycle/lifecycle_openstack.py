@@ -26,7 +26,9 @@ from sysinv.helm.lifecycle_constants import LifecycleConstants
 from tsconfig import tsconfig as tsc
 
 from k8sapp_openstack import utils as app_utils
+from k8sapp_openstack.common import artifacts
 from k8sapp_openstack.common import constants as app_constants
+from k8sapp_openstack.helm import cinder
 from k8sapp_openstack.helpers import ldap
 from k8sapp_openstack.utils import check_dex_healthy
 from k8sapp_openstack.utils import check_if_namespace_exists
@@ -692,6 +694,9 @@ class OpenstackAppLifecycleOperator(base.AppLifecycleOperator):
         # Check system type
         self._semantic_check_dc_system_type(app)
 
+        # Check storage_conf.artifacts, before and regardless of the backends
+        self._semantic_check_artifacts(conductor_obj.dbapi, app)
+
         # Check storage backends: availability, ESB required-field validation,
         # ESB secretRef resolvability, ESB backup StorageClass, and StorageClass
         # resolution/immutability.
@@ -731,6 +736,122 @@ class OpenstackAppLifecycleOperator(base.AppLifecycleOperator):
             raise exception.LifecycleSemanticCheckException(
                 "There are OpenStack instances created in the system."
                 " Please delete all Openstack instances before removing the application")
+
+    def _semantic_check_artifacts(self, dbapi, app):
+        """Validate storage_conf.artifacts, whatever the storage backends.
+
+        Blocking errors raise; an image without a digest and an artifact with
+        no enabled consumer only warn. The chart still checks the final render.
+        """
+        found, entries = app_utils.get_user_override(
+            app_constants.HELM_CHART_CINDER,
+            app_constants.OVERRIDE_ARTIFACTS)
+        if not found:
+            return
+
+        try:
+            if entries is None:
+                raise artifacts.ArtifactError(
+                    app_constants.OVERRIDE_ARTIFACTS,
+                    "artifacts is null; expected a list. Omit it or use [] "
+                    "for no delivery")
+            records = artifacts.normalize_artifacts(entries)
+        except artifacts.ArtifactError as err:
+            self._raise_artifact_error(err)
+
+        if records:
+            self._check_artifact_delivery(dbapi, app, records)
+            self._warn_artifacts(dbapi, app, records)
+
+    @staticmethod
+    def _raise_artifact_error(err, component=None, record=None):
+        if record is not None:
+            # Name the artifact at fault, with its index in the list.
+            err = artifacts.ArtifactError(
+                record["config_path"], err.reason,
+                name=record["display_name"], artifact_id=record["id"])
+        msg = "Invalid artifact configuration"
+        if component:
+            label = app_constants.ARTIFACT_COMPONENT_POD_KEYS[
+                component].replace("_", "-")
+            msg += " for %s: %s" % (label, err)
+        else:
+            msg += ": %s" % err
+        LOG.error(msg)
+        raise exception.LifecycleSemanticCheckException(msg)
+
+    def _check_artifact_delivery(self, dbapi, app, records):
+        """Check what each consuming container would receive."""
+        chart_paths = app_utils.get_cinder_chart_mount_paths()
+        for component in app_constants.ARTIFACT_COMPONENTS:
+            selected = [r for r in records if component in r["targets"]]
+            if not selected:
+                continue
+            record = None
+            try:
+                if app_utils.is_cinder_component_enabled(
+                        dbapi, app.name, component):
+                    self._check_manual_pythonpath(component)
+                mounts, volumes = app_utils.get_cinder_effective_mounts(
+                    component, self._plugin_mounts(component))
+                # One artifact at a time, so an error names the one that
+                # introduces it.
+                contributions = []
+                for record in selected:
+                    contributions.append(self._artifact_contribution(record))
+                    artifacts.compose_component_delivery(
+                        contributions, existing_mounts=mounts,
+                        existing_volumes=volumes)
+                    artifacts.check_reserved_destinations(
+                        contributions[-1]["volumeMounts"], chart_paths)
+            except artifacts.ArtifactError as err:
+                self._raise_artifact_error(err, component, record)
+
+    @staticmethod
+    def _artifact_contribution(record):
+        """The delivery the Cinder plugin generates for one artifact."""
+        plugin = cinder.CinderHelm(None)
+        if record["consumption"]["kind"] == app_constants.ARTIFACT_KIND_PYTHON:
+            return plugin._build_python_contribution(record)
+        return plugin._build_mounts_contribution(record)
+
+    @staticmethod
+    def _plugin_mounts(component):
+        """The mounts the Cinder plugin generates for one consumer."""
+        return cinder.CinderHelm(None)._get_mount_overrides(
+            include_backup_mount=(
+                component == app_constants.ARTIFACT_COMPONENT_BACKUP))
+
+    @staticmethod
+    def _check_manual_pythonpath(component):
+        """The chart composes PYTHONPATH and only accepts a string."""
+        key = app_constants.ARTIFACT_COMPONENT_POD_KEYS[component]
+        config_path = "pod.env.%s.PYTHONPATH" % key
+        found, manual = app_utils.get_user_override(
+            app_constants.HELM_CHART_CINDER, config_path)
+        if found and manual is not None and not isinstance(manual, str):
+            raise artifacts.ArtifactError(
+                config_path,
+                "expected a string, got %s" % type(manual).__name__)
+
+    @staticmethod
+    def _warn_artifacts(dbapi, app, records):
+        enabled = {}
+        for record in records:
+            label = "%s [%s] (id=%s)" % (
+                record["config_path"], record["display_name"], record["id"])
+            if not artifacts.is_digest_pinned(record["image"]):
+                LOG.warning("%s: image %s has no immutable digest; it is "
+                            "used as declared", label, record["image"])
+
+            for component in record["targets"]:
+                if component not in enabled:
+                    enabled[component] = app_utils.is_cinder_component_enabled(
+                        dbapi, app.name, component)
+            if not any(enabled[c] for c in record["targets"]):
+                LOG.warning("%s: none of the selected consumers (%s) is "
+                            "enabled; the artifact is accepted but not "
+                            "delivered", label, ", ".join(record["targets"]))
 
     def _semantic_check_storage_backends(self):
         """Pre-apply semantic checks for all storage backends.

@@ -8,6 +8,7 @@ import contextlib
 from http import HTTPStatus
 import os
 import subprocess
+import tempfile
 import types
 
 from kubernetes.client.rest import ApiException as KubeApiException
@@ -6186,3 +6187,281 @@ class RemoveCleanupTest(dbbase.ControllerHostTestCase):
         core.read_namespace.return_value = ns
         core.replace_namespace_finalize.side_effect = Exception("replace failed")
         self.assertFalse(app_utils.force_finalize_namespace())
+
+
+class DeleteHelmReleaseForChartRenameTest(dbbase.ControllerHostTestCase):
+    """Tests for the HelmRelease deletion done when a chart is renamed."""
+
+    def _release(self, chart='foo-app', suspend=False):
+        return {'spec': {'chart': {'spec': {'chart': chart}},
+                         'suspend': suspend}}
+
+    def _run(self, kube, desired='foo', times=None):
+        """Run the helper with the clock and sleep mocked."""
+        ticks = iter(times if times is not None else range(0, 1000, 10))
+        with mock.patch('k8sapp_openstack.utils.time') as mock_time:
+            mock_time.time.side_effect = lambda: next(ticks)
+            result = app_utils.delete_helmrelease_for_chart_rename(
+                'cinder', desired, timeout=30, interval=2)
+        return result, mock_time
+
+    @mock.patch('k8sapp_openstack.utils.kubernetes.KubeOperator')
+    def test_absent_helmrelease_is_a_noop(self, mock_kube):
+        kube = mock_kube.return_value
+        kube.get_custom_resource.return_value = None
+
+        result, _ = self._run(kube)
+
+        self.assertFalse(result)
+        kube.patch_custom_resource.assert_not_called()
+        kube.delete_custom_resource.assert_not_called()
+
+    @mock.patch('k8sapp_openstack.utils.kubernetes.KubeOperator')
+    def test_same_chart_is_a_noop(self, mock_kube):
+        kube = mock_kube.return_value
+        kube.get_custom_resource.return_value = self._release('foo')
+
+        result, _ = self._run(kube)
+
+        self.assertFalse(result)
+        kube.patch_custom_resource.assert_not_called()
+        kube.delete_custom_resource.assert_not_called()
+
+    @mock.patch('k8sapp_openstack.utils.kubernetes.KubeOperator')
+    def test_different_chart_suspends_verifies_deletes_and_waits(
+            self, mock_kube):
+        kube = mock_kube.return_value
+        order = mock.Mock()
+        kube.patch_custom_resource.side_effect = order.patch
+        kube.delete_custom_resource.side_effect = order.delete
+        # initial read, verify after the patch, two reads while waiting
+        kube.get_custom_resource.side_effect = [
+            self._release('foo-app', suspend=True),
+            self._release('foo-app', suspend=True),
+            self._release('foo-app', suspend=True),
+            None]
+
+        result, mock_time = self._run(kube)
+
+        self.assertTrue(result)
+        self.assertEqual(4, kube.get_custom_resource.call_count)
+        crd = (constants.FLUXCD_CRD_HELM_REL_GROUP,
+               constants.FLUXCD_CRD_HELM_REL_VERSION,
+               app_constants.HELM_NS_OPENSTACK,
+               constants.FLUXCD_CRD_HELM_REL_PLURAL,
+               'cinder')
+        # Already suspended before the hook: the finalizer is left alone.
+        self.assertEqual(
+            [mock.call.patch(*crd, {'spec': {'suspend': True}}),
+             mock.call.delete(*crd)],
+            order.mock_calls)
+        mock_time.sleep.assert_called_with(2)
+
+    @mock.patch('k8sapp_openstack.utils.kubernetes.KubeOperator')
+    def test_finalizer_cleared_before_delete_when_hook_suspends(
+            self, mock_kube):
+        kube = mock_kube.return_value
+        kube.get_custom_resource.side_effect = [
+            self._release('foo-app', suspend=False),
+            self._release('foo-app', suspend=True),
+            None]
+
+        result, _ = self._run(kube)
+
+        self.assertTrue(result)
+        bodies = [c[0][-1] for c in kube.patch_custom_resource.call_args_list]
+        self.assertEqual(
+            [{'spec': {'suspend': True}}, {'metadata': {'finalizers': []}}],
+            bodies)
+        kube.delete_custom_resource.assert_called_once()
+
+    @mock.patch('k8sapp_openstack.utils.kubernetes.KubeOperator')
+    def test_finalizer_fallback_after_timeout(self, mock_kube):
+        kube = mock_kube.return_value
+        present = self._release('foo-app', suspend=True)
+        # initial, verify, wait (still there, past the deadline), then gone
+        kube.get_custom_resource.side_effect = [
+            present, present, present, None]
+
+        result, _ = self._run(kube, times=[0, 100])
+
+        self.assertTrue(result)
+        bodies = [c[0][-1] for c in kube.patch_custom_resource.call_args_list]
+        self.assertEqual(
+            [{'spec': {'suspend': True}}, {'metadata': {'finalizers': []}}],
+            bodies)
+
+    @mock.patch('k8sapp_openstack.utils.kubernetes.KubeOperator')
+    def test_still_present_after_finalizer_fallback_returns_none(
+            self, mock_kube):
+        kube = mock_kube.return_value
+        present = self._release('foo-app', suspend=True)
+        kube.get_custom_resource.return_value = present
+
+        result, _ = self._run(kube, times=[0, 100])
+
+        self.assertIsNone(result)
+
+    @mock.patch('k8sapp_openstack.utils._clear_helmrelease_finalizer',
+                return_value=False)
+    @mock.patch('k8sapp_openstack.utils.kubernetes.KubeOperator')
+    def test_finalizer_clear_failure_before_delete_returns_none(
+            self, mock_kube, mock_clear):
+        kube = mock_kube.return_value
+        kube.get_custom_resource.side_effect = [
+            self._release('foo-app', suspend=False),
+            self._release('foo-app', suspend=True)]
+
+        result, _ = self._run(kube)
+
+        self.assertIsNone(result)
+        mock_clear.assert_called_once()
+        kube.delete_custom_resource.assert_not_called()
+
+    @mock.patch('k8sapp_openstack.utils._clear_helmrelease_finalizer',
+                return_value=False)
+    @mock.patch('k8sapp_openstack.utils.kubernetes.KubeOperator')
+    def test_finalizer_clear_failure_in_fallback_returns_none(
+            self, mock_kube, mock_clear):
+        kube = mock_kube.return_value
+        present = self._release('foo-app', suspend=True)
+        # Already suspended, so the finalizer is only cleared by the
+        # fallback after the timeout.
+        kube.get_custom_resource.return_value = present
+
+        result, _ = self._run(kube, times=[0, 100])
+
+        self.assertIsNone(result)
+        mock_clear.assert_called_once()
+        kube.delete_custom_resource.assert_called_once()
+
+    @mock.patch('k8sapp_openstack.utils.kubernetes.KubeOperator')
+    def test_suspend_not_verified_returns_none_and_does_not_delete(
+            self, mock_kube):
+        kube = mock_kube.return_value
+        kube.get_custom_resource.return_value = self._release(
+            'foo-app', suspend=False)
+
+        result, _ = self._run(kube)
+
+        self.assertIsNone(result)
+        kube.delete_custom_resource.assert_not_called()
+
+    @mock.patch('k8sapp_openstack.utils.kubernetes.KubeOperator')
+    def test_api_error_on_initial_read_returns_none(self, mock_kube):
+        kube = mock_kube.return_value
+        kube.get_custom_resource.side_effect = KubeApiException(
+            status=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+        result, _ = self._run(kube)
+
+        self.assertIsNone(result)
+        kube.patch_custom_resource.assert_not_called()
+        kube.delete_custom_resource.assert_not_called()
+
+    @mock.patch('k8sapp_openstack.utils.kubernetes.KubeOperator')
+    def test_api_error_on_suspend_returns_none_and_does_not_delete(
+            self, mock_kube):
+        kube = mock_kube.return_value
+        kube.get_custom_resource.return_value = self._release(
+            'foo-app', suspend=False)
+        kube.patch_custom_resource.side_effect = KubeApiException(
+            status=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+        result, _ = self._run(kube)
+
+        self.assertIsNone(result)
+        kube.delete_custom_resource.assert_not_called()
+
+    @mock.patch('k8sapp_openstack.utils.kubernetes.KubeOperator')
+    def test_api_error_on_verify_read_returns_none_and_does_not_delete(
+            self, mock_kube):
+        kube = mock_kube.return_value
+        kube.get_custom_resource.side_effect = [
+            self._release('foo-app', suspend=False),
+            KubeApiException(status=HTTPStatus.INTERNAL_SERVER_ERROR)]
+
+        result, _ = self._run(kube)
+
+        self.assertIsNone(result)
+        kube.delete_custom_resource.assert_not_called()
+
+    @mock.patch('k8sapp_openstack.utils.kubernetes.KubeOperator')
+    def test_api_error_on_delete_returns_none(self, mock_kube):
+        kube = mock_kube.return_value
+        kube.get_custom_resource.side_effect = [
+            self._release('foo-app', suspend=True),
+            self._release('foo-app', suspend=True)]
+        kube.delete_custom_resource.side_effect = KubeApiException(
+            status=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+        result, _ = self._run(kube)
+
+        self.assertIsNone(result)
+        kube.delete_custom_resource.assert_called_once()
+
+    @mock.patch('k8sapp_openstack.utils.kubernetes.KubeOperator')
+    def test_api_error_during_wait_returns_none(self, mock_kube):
+        kube = mock_kube.return_value
+        kube.get_custom_resource.side_effect = [
+            self._release('foo-app', suspend=True),
+            self._release('foo-app', suspend=True),
+            KubeApiException(status=HTTPStatus.INTERNAL_SERVER_ERROR)]
+
+        result, _ = self._run(kube, times=[0, 1])
+
+        self.assertIsNone(result)
+        kube.delete_custom_resource.assert_called_once()
+
+    @mock.patch('k8sapp_openstack.utils.kubernetes.KubeOperator')
+    def test_api_error_on_read_after_finalizer_fallback_returns_none(
+            self, mock_kube):
+        kube = mock_kube.return_value
+        present = self._release('foo-app', suspend=True)
+        kube.get_custom_resource.side_effect = [
+            present, present, present,
+            KubeApiException(status=HTTPStatus.INTERNAL_SERVER_ERROR)]
+
+        result, _ = self._run(kube, times=[0, 100])
+
+        self.assertIsNone(result)
+
+
+class GetHelmReleaseChartNameTest(dbbase.ControllerHostTestCase):
+    """Tests for reading a HelmRelease chart name from a synced manifest."""
+
+    @mock.patch('k8sapp_openstack.utils.cutils.'
+                'generate_synced_fluxcd_manifests_fqpn')
+    def test_reads_chart_name(self, mock_fqpn):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, 'cinder'))
+            with open(os.path.join(tmp, 'cinder', 'helmrelease.yaml'),
+                      'w') as f:
+                f.write('spec:\n  chart:\n    spec:\n      chart: foo\n')
+            mock_fqpn.return_value = tmp
+
+            self.assertEqual(
+                'foo',
+                app_utils.get_helmrelease_chart_name('app', '1.0', 'cinder'))
+
+    @mock.patch('k8sapp_openstack.utils.cutils.'
+                'generate_synced_fluxcd_manifests_fqpn')
+    def test_missing_manifest_returns_none(self, mock_fqpn):
+        with tempfile.TemporaryDirectory() as tmp:
+            mock_fqpn.return_value = tmp
+
+            self.assertIsNone(
+                app_utils.get_helmrelease_chart_name('app', '1.0', 'cinder'))
+
+    @mock.patch('k8sapp_openstack.utils.cutils.'
+                'generate_synced_fluxcd_manifests_fqpn')
+    def test_malformed_manifest_returns_none(self, mock_fqpn):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, 'cinder'))
+            with open(os.path.join(tmp, 'cinder', 'helmrelease.yaml'),
+                      'w') as f:
+                f.write('spec: {}\n')
+            mock_fqpn.return_value = tmp
+
+            self.assertIsNone(
+                app_utils.get_helmrelease_chart_name('app', '1.0', 'cinder'))

@@ -1,0 +1,574 @@
+From a39bed5afef531cac105ee67c3471c1ab16ce637 Mon Sep 17 00:00:00 2001
+From: Sridhar Kumar Ettkepalli <SridharKumar.Ettkepalli@windriver.com>
+Date: Thu, 10 Dec 2026 03:10:24 -0500
+Subject: [PATCH] Skip recovery of an instance that turned it off
+
+masakari-engine restarts every instance whose QEMU process dies once
+process_all_instances is set, and it has no way to leave one alone. On
+StarlingX an instance turns automatic recovery off with the flavor
+extra spec sw:wrs:auto_recovery or the image property
+sw_wrs_auto_recovery set to false, and NFV-VIM leaves such an instance
+stopped. With Masakari's instance monitor on, it is restarted anyway.
+
+Add [instance_failure] recovery_flavor_extra_spec and
+recovery_image_property. When set, StopInstanceTask reads the flavor's
+extra spec, and if the flavor doesn't set it, the image property, the
+same order NFV-VIM uses. If the value is false, recovery is skipped as
+for an instance that is not HA_Enabled: the notification finishes and
+the instance is left as it is. The reason is written to the notification
+details and the engine log: "Skipping recovery for instance: <uuid> as
+its flavor or image turns recovery off". Only true or false count, in
+any case, as in NFV-VIM; any other value is logged and ignored. A
+volume-backed instance has no image, so only the flavor counts, and a
+flavor whose extra specs come back empty or null reads as unset.
+
+Each image read waits 30 s at most. A read that times out, can't
+connect or gets a 5xx is tried three times, so a glance that never
+answers delays the recovery by about 90 s; any other error is not
+retried. An image glance doesn't have counts as unset, and the log line gives the URL that
+was read, so a wrong endpoint shows up there. If the image still can't
+be read, the instance is recovered and a warning is logged, which keeps
+Masakari's behaviour for an instance whose flag is unknown. So an
+opt-out set only on the image is not honoured while glance can't be
+read; one set on the flavor is not affected. NFV-VIM keeps the image
+data from its audit and still honours the opt-out then.
+
+The flavor comes with the server at microversion 2.53, so there is no
+extra call for it. The image is read from glance on the session the
+nova client already uses. Both options are empty by default, which
+leaves upstream behaviour unchanged. The host failure flow is not
+changed.
+
+Proposed upstream as https://review.opendev.org/c/openstack/masakari/+/1020484
+This patch must be removed when the masakari version packaged here
+includes it.
+
+Story: 2011913
+Task: 56875
+
+Signed-off-by: Sridhar Kumar Ettkepalli <SridharKumar.Ettkepalli@windriver.com>
+---
+ masakari/compute/nova.py                      |  29 +++
+ masakari/conf/engine_driver.py                |  17 ++
+ .../drivers/taskflow/instance_failure.py      |  76 ++++++
+ masakari/tests/unit/compute/test_nova.py      |  58 +++++
+ .../taskflow/test_instance_failure_flow.py    | 240 ++++++++++++++++++
+ 5 files changed, 420 insertions(+)
+
+diff --git a/masakari/compute/nova.py b/masakari/compute/nova.py
+index 7cec6f0..b704c83 100644
+--- a/masakari/compute/nova.py
++++ b/masakari/compute/nova.py
+@@ -19,6 +19,7 @@ Handles all requests to Nova.
+ import functools
+ import sys
+ 
++import keystoneauth1.adapter
+ from keystoneauth1 import exceptions as keystone_exception
+ import keystoneauth1.loading
+ import keystoneauth1.loading.session
+@@ -39,6 +40,8 @@ CONF.import_group('keystone_authtoken', 'keystonemiddleware.auth_token')
+ LOG = logging.getLogger(__name__)
+ 
+ NOVA_API_VERSION = "2.53"
++# How long the image read for the recovery flag waits for glance.
++GLANCE_TIMEOUT_SECONDS = 30
+ 
+ nova_extensions = [ext for ext in
+                    nova_client.discover_extensions(NOVA_API_VERSION)
+@@ -199,6 +202,32 @@ class API(object):
+         LOG.info(msg, {'uuid': uuid})
+         return nova.servers.get(uuid)
+ 
++    def get_image_properties(self, context, image_id):
++        """Get an image from glance, on the session nova uses.
++
++        Returns an empty dict when glance has no such image.
++        """
++        # novaclient() has already rejected a malformed value.
++        nova = novaclient(context)
++        _, _, endpoint_type = CONF.nova_catalog_admin_info.split(':')
++        # The catalog image endpoint is unversioned, as glance registers it,
++        # so the image API v2 path is added here.
++        glance = keystoneauth1.adapter.Adapter(
++            session=nova.client.session,
++            service_type='image',
++            interface=endpoint_type.replace('URL', ''),
++            region_name=CONF.os_region_name)
++        LOG.info('Call get image command for image %s', image_id)
++        try:
++            resp = glance.get('/v2/images/%s' % image_id,
++                              timeout=GLANCE_TIMEOUT_SECONDS)
++        except keystone_exception.NotFound as e:
++            # The URL shows whether it was the image or the endpoint.
++            LOG.info('Image %(image)s not found at %(url)s',
++                     {'image': image_id, 'url': getattr(e, 'url', None)})
++            return {}
++        return resp.json()
++
+     @translate_nova_exception
+     def stop_server(self, context, uuid):
+         """Stop a server."""
+diff --git a/masakari/conf/engine_driver.py b/masakari/conf/engine_driver.py
+index 207179a..5e77b14 100644
+--- a/masakari/conf/engine_driver.py
++++ b/masakari/conf/engine_driver.py
+@@ -114,6 +114,23 @@ per-instance behaviour of ``[instance_failure]\\process_all_instances``.
+ The default is the same for both failure types (host, instance) but the value
+ can be overridden to make the metadata key different per failure type.
+     """),
++
++    cfg.StrOpt('recovery_flavor_extra_spec',
++               default='',
++               help="""
++Flavor extra spec that turns off recovery of an instance when it is set to
++false. When the flavor does not set it, the image property named by
++``recovery_image_property`` is used instead. An instance that sets neither
++is recovered. Empty, the default, means it is not read.
++    """),
++
++    cfg.StrOpt('recovery_image_property',
++               default='',
++               help="""
++Image property that turns off recovery of an instance when it is set to
++false and its flavor does not set ``recovery_flavor_extra_spec``. Empty, the
++default, means it is not read.
++    """),
+ ]
+ 
+ taskflow_options = [
+diff --git a/masakari/engine/drivers/taskflow/instance_failure.py b/masakari/engine/drivers/taskflow/instance_failure.py
+index f6f03af..14d5813 100644
+--- a/masakari/engine/drivers/taskflow/instance_failure.py
++++ b/masakari/engine/drivers/taskflow/instance_failure.py
+@@ -13,6 +13,8 @@
+ #    License for the specific language governing permissions and limitations
+ #    under the License.
+ 
++import eventlet
++from keystoneauth1 import exceptions as keystone_exception
+ from oslo_config import cfg
+ from oslo_log import log as logging
+ from oslo_service import loopingcall
+@@ -28,6 +30,12 @@ CONF = masakari.conf.CONF
+ LOG = logging.getLogger(__name__)
+ ACTION = "instance:recovery"
+ TASKFLOW_CONF = cfg.CONF.taskflow_driver_recovery_flows
++IMAGE_READ_ATTEMPTS = 3
++IMAGE_READ_RETRY_DELAY_SECONDS = 1
++# A second read can only help when glance did not answer or failed itself.
++IMAGE_READ_RETRY_ERRORS = (keystone_exception.ConnectionError,
++                           keystone_exception.RequestTimeout,
++                           keystone_exception.HttpServerError)
+ 
+ 
+ class StopInstanceTask(base.MasakariTask):
+@@ -37,6 +45,66 @@ class StopInstanceTask(base.MasakariTask):
+                                                novaclient,
+                                                **kwargs)
+ 
++    @staticmethod
++    def _parse_recovery(value, name, instance_uuid):
++        """Return the boolean value of a recovery flag, None if unset."""
++        if value is None:
++            return None
++        # Only true or false, in any case, as NFV-VIM reads them.
++        parsed = {'true': True, 'false': False}.get(str(value).lower())
++        if parsed is None:
++            LOG.warning("Ignoring %(name)s=%(value)s on instance "
++                        "%(instance_uuid)s, expecting true or false.",
++                        {'name': name, 'value': value,
++                         'instance_uuid': instance_uuid})
++        return parsed
++
++    def _get_image_properties(self, image_id):
++        """Return the properties of an image, None if it can't be read.
++
++        A read that times out, can't connect or gets a 5xx is tried
++        IMAGE_READ_ATTEMPTS times; any other error is not retried.
++        """
++        for attempt in range(1, IMAGE_READ_ATTEMPTS + 1):
++            try:
++                return self.novaclient.get_image_properties(self.context,
++                                                            image_id)
++            except IMAGE_READ_RETRY_ERRORS as e:
++                LOG.info("Could not read image %(image)s, attempt "
++                         "%(attempt)d of %(max)d: %(error)s",
++                         {'image': image_id, 'attempt': attempt,
++                          'max': IMAGE_READ_ATTEMPTS, 'error': e})
++                if attempt < IMAGE_READ_ATTEMPTS:
++                    eventlet.sleep(IMAGE_READ_RETRY_DELAY_SECONDS)
++            except Exception as e:
++                LOG.info("Could not read image %(image)s: %(error)s",
++                         {'image': image_id, 'error': e})
++                break
++        return None
++
++    def _recovery_turned_off(self, instance):
++        """Return True if the flavor, or else the image, turns recovery off."""
++        spec = CONF.instance_failure.recovery_flavor_extra_spec
++        prop = CONF.instance_failure.recovery_image_property
++        recover = None
++        if spec:
++            flavor = getattr(instance, 'flavor', None) or {}
++            recover = self._parse_recovery(
++                (flavor.get('extra_specs') or {}).get(spec), spec, instance.id)
++        # A volume-backed instance has no image.
++        image = getattr(instance, 'image', None)
++        if recover is None and prop and image:
++            properties = self._get_image_properties(image['id'])
++            if properties is None:
++                LOG.warning("Could not read image %(image)s of instance "
++                            "%(instance_uuid)s, recovering it",
++                            {'image': image['id'],
++                             'instance_uuid': instance.id})
++            else:
++                recover = self._parse_recovery(
++                    properties.get(prop), prop, instance.id)
++        return recover is False
++
+     def execute(self, instance_uuid):
+         """Stop the instance for recovery."""
+         instance = self.novaclient.get_server(self.context, instance_uuid)
+@@ -55,6 +123,14 @@ class StopInstanceTask(base.MasakariTask):
+             self.update_details(msg, 1.0)
+             raise exception.SkipInstanceRecoveryException()
+ 
++        if self._recovery_turned_off(instance):
++            msg = ("Skipping recovery for instance: %(instance_uuid)s as its "
++                   "flavor or image turns recovery off") % {
++                'instance_uuid': instance_uuid}
++            LOG.info(msg)
++            self.update_details(msg, 1.0)
++            raise exception.SkipInstanceRecoveryException()
++
+         vm_state = getattr(instance, 'OS-EXT-STS:vm_state')
+         if vm_state in ['paused', 'rescued']:
+             msg = ("Recovery of instance '%(instance_uuid)s' is ignored as it "
+diff --git a/masakari/tests/unit/compute/test_nova.py b/masakari/tests/unit/compute/test_nova.py
+index 8c351d6..23ab190 100644
+--- a/masakari/tests/unit/compute/test_nova.py
++++ b/masakari/tests/unit/compute/test_nova.py
+@@ -197,6 +197,64 @@ class NovaApiTestCase(base.TestCase):
+         mock_servers.list.assert_called_once_with(
+             detailed=True, search_opts={'host': 'fake', 'all_tenants': True})
+ 
++    @mock.patch('keystoneauth1.adapter.Adapter')
++    @mock.patch('masakari.compute.nova.novaclient')
++    def test_get_image_properties(self, mock_novaclient, mock_adapter):
++        self.override_config('nova_catalog_admin_info',
++                             'compute:nova:internalURL')
++        self.override_config('os_region_name', 'RegionOne')
++        mock_adapter.return_value.get.return_value.json.return_value = {
++            'id': 'fake-image', 'sw_wrs_auto_recovery': 'false'}
++
++        props = self.api.get_image_properties(self.ctx, 'fake-image')
++
++        mock_novaclient.assert_called_once_with(self.ctx)
++        mock_adapter.assert_called_once_with(
++            session=mock_novaclient.return_value.client.session,
++            service_type='image', interface='internal',
++            region_name='RegionOne')
++        mock_adapter.return_value.get.assert_called_once_with(
++            '/v2/images/fake-image', timeout=nova.GLANCE_TIMEOUT_SECONDS)
++        self.assertEqual('false', props['sw_wrs_auto_recovery'])
++
++    @mock.patch('keystoneauth1.adapter.Adapter')
++    @mock.patch('masakari.compute.nova.novaclient')
++    def test_get_image_properties_not_found(self, mock_novaclient,
++                                            mock_adapter):
++        mock_adapter.return_value.get.side_effect = (
++            keystone_exception.NotFound())
++
++        props = self.api.get_image_properties(self.ctx, 'fake-image')
++
++        self.assertEqual({}, props)
++
++    @mock.patch.object(nova.LOG, 'info')
++    @mock.patch('keystoneauth1.adapter.Adapter')
++    @mock.patch('masakari.compute.nova.novaclient')
++    def test_get_image_properties_not_found_logs_url(self, mock_novaclient,
++                                                     mock_adapter, mock_info):
++        url = 'http://glance:9292/v2/images/fake-image'
++        mock_adapter.return_value.get.side_effect = (
++            keystone_exception.NotFound(url=url))
++
++        self.api.get_image_properties(self.ctx, 'fake-image')
++
++        mock_info.assert_called_with(
++            'Image %(image)s not found at %(url)s',
++            {'image': 'fake-image', 'url': url})
++
++    @mock.patch('keystoneauth1.adapter.Adapter')
++    @mock.patch('masakari.compute.nova.novaclient')
++    def test_get_image_properties_timeout_is_raised(self, mock_novaclient,
++                                                    mock_adapter):
++        # Only a missing image counts as unset; the caller decides on
++        # anything else.
++        for error in (keystone_exception.ConnectTimeout(),
++                      keystone_exception.ConnectFailure()):
++            mock_adapter.return_value.get.side_effect = error
++            self.assertRaises(type(error), self.api.get_image_properties,
++                              self.ctx, 'fake-image')
++
+     @mock.patch('masakari.compute.nova.novaclient')
+     def test_enable_disable_service_enable(self, mock_novaclient):
+         host = 'fake'
+diff --git a/masakari/tests/unit/engine/drivers/taskflow/test_instance_failure_flow.py b/masakari/tests/unit/engine/drivers/taskflow/test_instance_failure_flow.py
+index eb19d2f..95a3c99 100644
+--- a/masakari/tests/unit/engine/drivers/taskflow/test_instance_failure_flow.py
++++ b/masakari/tests/unit/engine/drivers/taskflow/test_instance_failure_flow.py
+@@ -19,6 +19,8 @@ Unit Tests for instance failure TaskFlow
+ 
+ from unittest import mock
+ 
++from keystoneauth1 import exceptions as keystone_exception
++
+ from masakari.compute import nova
+ from masakari import context
+ from masakari.engine.drivers.taskflow import instance_failure
+@@ -388,3 +390,241 @@ class InstanceFailureTestCase(base.TestCase):
+                       "' vm_state is ACTIVE"),
+             mock.call('Failed to start instance 1', 1.0)
+         ])
++
++
++@mock.patch('masakari.compute.nova.novaclient')
++@mock.patch('masakari.engine.drivers.taskflow.base.MasakariTask.'
++            'update_details')
++class InstanceFailureRecoveryFlagTestCase(base.TestCase):
++    """The flavor extra spec and image property that turn recovery off."""
++
++    SPEC = 'sw:wrs:auto_recovery'
++    PROP = 'sw_wrs_auto_recovery'
++    SKIP_MSG = ("Skipping recovery for instance: 1 as its flavor or image "
++                "turns recovery off")
++
++    def setUp(self):
++        super(InstanceFailureRecoveryFlagTestCase, self).setUp()
++        self.ctxt = context.get_admin_context()
++        self.novaclient = nova.API()
++        self.fake_client = fakes.FakeNovaClient()
++        self.instance_id = "1"
++        self.override_config('wait_period_after_power_off', 2)
++        self.override_config("process_all_instances", True,
++                             "instance_failure")
++        self.override_config("recovery_flavor_extra_spec", self.SPEC,
++                             "instance_failure")
++        self.override_config("recovery_image_property", self.PROP,
++                             "instance_failure")
++        self.server = self.fake_client.servers.create(self.instance_id,
++                                                      host="fake-host")
++
++    def _set(self, flavor_value=None, image=True):
++        specs = {} if flavor_value is None else {self.SPEC: flavor_value}
++        self.server.flavor = {'extra_specs': specs}
++        self.server.image = {'id': 'fake-image'} if image else ''
++
++    def _execute(self, image_properties=None, image_error=None):
++        task = instance_failure.StopInstanceTask(self.ctxt, self.novaclient)
++        with mock.patch.object(self.novaclient, 'get_image_properties',
++                               return_value=image_properties or {},
++                               side_effect=image_error) as get_image:
++            task.execute(self.instance_id)
++        return get_image
++
++    def _assert_skipped(self, mock_notify, image_properties=None):
++        task = instance_failure.StopInstanceTask(self.ctxt, self.novaclient)
++        with mock.patch.object(self.novaclient, 'get_image_properties',
++                               return_value=image_properties or {}):
++            self.assertRaises(exception.SkipInstanceRecoveryException,
++                              task.execute, self.instance_id)
++        self.assertEqual('active',
++                         getattr(self.server, 'OS-EXT-STS:vm_state'))
++        mock_notify.assert_called_once_with(self.SKIP_MSG, 1.0)
++
++    def _assert_stopped(self):
++        self.assertEqual('stopped',
++                         getattr(self.server, 'OS-EXT-STS:vm_state'))
++
++    def test_flavor_false_skips(self, mock_notify, mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        self._set('False')
++        self._assert_skipped(mock_notify)
++
++    def test_flavor_true_wins_over_image(self, mock_notify, mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        self._set('true')
++        get_image = self._execute({self.PROP: 'false'})
++        get_image.assert_not_called()
++        self._assert_stopped()
++
++    def test_image_false_skips(self, mock_notify, mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        self._set()
++        self._assert_skipped(mock_notify, {self.PROP: 'false'})
++
++    def test_image_true_recovers(self, mock_notify, mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        self._set()
++        get_image = self._execute({self.PROP: 'True'})
++        get_image.assert_called_once_with(self.ctxt, 'fake-image')
++        self._assert_stopped()
++
++    def test_neither_set_recovers(self, mock_notify, mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        self._set()
++        self._execute({})
++        self._assert_stopped()
++
++    def test_volume_backed_reads_no_image(self, mock_notify,
++                                          mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        self._set(image=False)
++        get_image = self._execute({self.PROP: 'false'})
++        get_image.assert_not_called()
++        self._assert_stopped()
++
++    def test_options_unset_read_nothing(self, mock_notify, mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        self.override_config("recovery_flavor_extra_spec", '',
++                             "instance_failure")
++        self.override_config("recovery_image_property", '',
++                             "instance_failure")
++        self._set('false')
++        get_image = self._execute({self.PROP: 'false'})
++        get_image.assert_not_called()
++        self._assert_stopped()
++
++    def test_no_flavor_attribute_reads_image(self, mock_notify,
++                                             mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        self.server.image = {'id': 'fake-image'}
++        self._assert_skipped(mock_notify, {self.PROP: 'false'})
++
++    @mock.patch.object(instance_failure.LOG, 'warning')
++    def test_bad_flavor_value_falls_back_to_image(self, mock_warning,
++                                                  mock_notify,
++                                                  mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        self._set('maybe')
++        self._assert_skipped(mock_notify, {self.PROP: 'false'})
++        mock_warning.assert_called_once()
++
++    @mock.patch.object(instance_failure.LOG, 'warning')
++    def test_only_true_or_false_count(self, mock_warning, mock_notify,
++                                      mock_novaclient):
++        # NFV-VIM reads only true or false; off, no, 0 and the like are
++        # ignored here, so the instance is recovered.
++        mock_novaclient.return_value = self.fake_client
++        for value in ('off', 'no', '0', 'n', 'f'):
++            setattr(self.server, 'OS-EXT-STS:vm_state', 'active')
++            self._set(value)
++            self._execute({})
++            self._assert_stopped()
++        self.assertEqual(5, mock_warning.call_count)
++
++    def test_flag_is_case_insensitive(self, mock_notify, mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        self._set('FALSE')
++        self._assert_skipped(mock_notify)
++
++    def test_missing_image_recovers(self, mock_notify, mock_novaclient):
++        # get_image_properties returns {} for an image glance doesn't have.
++        mock_novaclient.return_value = self.fake_client
++        self._set()
++        self._execute({})
++        self._assert_stopped()
++
++    @mock.patch.object(instance_failure.LOG, 'warning')
++    def test_bad_image_value_recovers(self, mock_warning, mock_notify,
++                                      mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        self._set()
++        self._execute({self.PROP: 'maybe'})
++        self._assert_stopped()
++        mock_warning.assert_called_once()
++
++    @mock.patch.object(instance_failure.LOG, 'warning')
++    @mock.patch('eventlet.sleep')
++    def test_image_error_recovers(self, mock_sleep, mock_warning,
++                                  mock_notify, mock_novaclient):
++        # An error a second read can't fix is not retried.
++        mock_novaclient.return_value = self.fake_client
++        for error in (Exception('bad response'),
++                      keystone_exception.Unauthorized(),
++                      keystone_exception.Forbidden()):
++            setattr(self.server, 'OS-EXT-STS:vm_state', 'active')
++            self._set()
++            get_image = self._execute(image_error=error)
++            get_image.assert_called_once_with(self.ctxt, 'fake-image')
++            self._assert_stopped()
++        mock_sleep.assert_not_called()
++        self.assertEqual(3, mock_warning.call_count)
++
++    @mock.patch.object(instance_failure.LOG, 'warning')
++    @mock.patch('eventlet.sleep')
++    def test_image_timeout_recovers(self, mock_sleep, mock_warning,
++                                    mock_notify, mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        for error in (keystone_exception.ConnectTimeout(),
++                      keystone_exception.ConnectFailure(),
++                      keystone_exception.ServiceUnavailable()):
++            setattr(self.server, 'OS-EXT-STS:vm_state', 'active')
++            self._set()
++            get_image = self._execute(image_error=error)
++            self.assertEqual(instance_failure.IMAGE_READ_ATTEMPTS,
++                             get_image.call_count)
++            self._assert_stopped()
++        self.assertEqual(3, mock_warning.call_count)
++
++    @mock.patch('eventlet.sleep')
++    def test_image_read_is_retried(self, mock_sleep, mock_notify,
++                                   mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        self._set()
++        task = instance_failure.StopInstanceTask(self.ctxt, self.novaclient)
++        with mock.patch.object(
++                self.novaclient, 'get_image_properties',
++                side_effect=[keystone_exception.ConnectTimeout(),
++                             {self.PROP: 'false'}]) as get_image:
++            self.assertRaises(exception.SkipInstanceRecoveryException,
++                              task.execute, self.instance_id)
++        self.assertEqual(2, get_image.call_count)
++        mock_sleep.assert_called_once_with(
++            instance_failure.IMAGE_READ_RETRY_DELAY_SECONDS)
++
++    @mock.patch.object(instance_failure.LOG, 'warning')
++    @mock.patch('eventlet.sleep')
++    def test_image_read_gives_up_after_the_attempts(
++            self, mock_sleep, mock_warning, mock_notify, mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        self._set()
++        get_image = self._execute(
++            image_error=keystone_exception.ConnectTimeout())
++        self.assertEqual(instance_failure.IMAGE_READ_ATTEMPTS,
++                         get_image.call_count)
++        self.assertEqual(instance_failure.IMAGE_READ_ATTEMPTS - 1,
++                         mock_sleep.call_count)
++        mock_warning.assert_called_once()
++        self._assert_stopped()
++
++    def test_flavor_extra_specs_none_reads_image(self, mock_notify,
++                                                 mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        self.server.flavor = {'extra_specs': None}
++        self.server.image = {'id': 'fake-image'}
++        self._assert_skipped(mock_notify, {self.PROP: 'false'})
++
++    def test_not_ha_enabled_skips_first(self, mock_notify, mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        self.override_config("process_all_instances", False,
++                             "instance_failure")
++        self._set('false')
++        task = instance_failure.StopInstanceTask(self.ctxt, self.novaclient)
++        with mock.patch.object(self.novaclient,
++                               'get_image_properties') as get_image:
++            self.assertRaises(exception.SkipInstanceRecoveryException,
++                              task.execute, self.instance_id)
++        get_image.assert_not_called()
++        mock_notify.assert_called_once_with(
++            "Skipping recovery for instance: 1 as it is not Ha_Enabled", 1.0)
+-- 
+2.34.1
+

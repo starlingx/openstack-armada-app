@@ -671,6 +671,10 @@ conf:
       # TODO(Story 2011913): honour the auto recovery opt-out and the local
       # disk size limit on evacuation before the host monitor is turned on.
       evacuate_all_instances: true
+      # Start the evacuation as soon as nova shows the host's compute service
+      # down instead of always sleeping wait_period_after_service_update.
+      # NFV-VIM forces a failed host down, so that is usually at once.
+      end_wait_when_service_down: true
     instance_failure:
       process_all_instances: true
       # Leave an instance whose flavor or image sets auto recovery off

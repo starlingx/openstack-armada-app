@@ -230,8 +230,41 @@ class GlanceHelm(openstack.OpenstackBaseHelm):
 
         return overrides
 
-    def _get_endpoints_overrides(self):
+    def _get_endpoints_dashboard_overrides(self):
+        """Describe the Horizon endpoint to the Glance chart.
+
+        The Glance chart derives [cors] allowed_origin from its own
+        endpoints.dashboard tree, so it must carry the host, scheme and
+        port the browser presents for Horizon. The static overrides set
+        scheme.public to https and port.web.public to 443, so scheme and
+        port are always set explicitly, never left to the defaults.
+
+        Without an endpoint domain (NodePort) the origin is not derived
+        and nothing is returned.
+        """
+        endpoint_domain = self._get_service_parameter(
+            constants.SERVICE_TYPE_OPENSTACK,
+            constants.SERVICE_PARAM_SECTION_OPENSTACK_HELM,
+            constants.SERVICE_PARAM_NAME_ENDPOINT_DOMAIN)
+        if endpoint_domain is None:
+            return {}
+
+        host = self._get_endpoints_host_fqdn_overrides(
+            app_constants.HELM_CHART_HORIZON).get('public', {}).get('host')
+        if self._is_openstack_https_ready():
+            scheme, port = 'https', 443
+        else:
+            scheme, port = 'http', 80
         return {
+            'dashboard': {
+                'host_fqdn_override': {'public': {'host': host}},
+                'scheme': {'public': scheme},
+                'port': {'web': {'public': port}},
+            }
+        }
+
+    def _get_endpoints_overrides(self):
+        overrides = {
             'image': {
                 'host_fqdn_override':
                     self._get_endpoints_host_fqdn_overrides(
@@ -259,6 +292,8 @@ class GlanceHelm(openstack.OpenstackBaseHelm):
             },
 
         }
+        overrides.update(self._get_endpoints_dashboard_overrides())
+        return overrides
 
     def _get_ceph_overrides(self):
         conf_ceph = {

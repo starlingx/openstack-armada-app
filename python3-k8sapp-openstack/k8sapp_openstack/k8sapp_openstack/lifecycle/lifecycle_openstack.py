@@ -64,6 +64,14 @@ class OpenstackAppLifecycleOperator(base.AppLifecycleOperator):
         :param hook_info: LifecycleHookInfo object
 
         """
+        # verify exceptionally when an app recover has been requested
+        # during a recover some hook_info fields might not present that would
+        # allow other operations to be dispatched such as 'relative_timing'
+        if hook_info.lifecycle_type == LifecycleConstants.APP_LIFECYCLE_TYPE_RESOURCE and \
+                hook_info.operation == constants.APP_RECOVER_OP:
+            LOG.info("app_lifecycle_actions began recover of app: %s", app.name)
+            return self._recover_actions(app_op, app, hook_info)
+
         # Operation
         # relative_timing is logged because a hook is only reachable when the
         # type, operation and timing all match what sysinv dispatches; without
@@ -99,8 +107,6 @@ class OpenstackAppLifecycleOperator(base.AppLifecycleOperator):
             elif hook_info.operation == constants.APP_REMOVE_OP and \
                     hook_info.relative_timing == LifecycleConstants.APP_LIFECYCLE_TIMING_POST:
                 return self._delete_app_specific_resources_post_remove(app_op, app, hook_info)
-            elif hook_info.operation == constants.APP_RECOVER_OP:
-                return self._recover_actions(app_op, app, hook_info)
             elif hook_info.operation == constants.APP_UPDATE_OP:
                 if hook_info.relative_timing == LifecycleConstants.APP_LIFECYCLE_TIMING_PRE:
                     return self.pre_update(app_op, app)

@@ -492,14 +492,14 @@ pod:
     enabled: true
     api:
       requests:
-        memory: "128Mi"
+        memory: "256Mi"
         cpu: "100m"
       limits:
         memory: "1024Mi"
         cpu: "2000m"
     decision_engine:
       requests:
-        memory: "128Mi"
+        memory: "192Mi"
         cpu: "100m"
       limits:
         memory: "1024Mi"

@@ -1,0 +1,820 @@
+From 770363c33bcd5984b080d26cdb8f208331ec4b30 Mon Sep 17 00:00:00 2001
+From: settkepa <SridharKumar.Ettkepalli@windriver.com>
+Date: Sun, 13 Dec 2026 22:43:22 -0500
+Subject: [PATCH] Skip evacuating instances that opted out or have big local
+ disks
+
+With evacuate_all_instances set, masakari-engine evacuates every
+instance on a failed host. On StarlingX an instance turns automatic
+recovery off with the flavor extra spec sw:wrs:auto_recovery or the
+image property sw_wrs_auto_recovery set to false, and NFV-VIM does not
+evacuate it. NFV-VIM also does not evacuate an image-backed instance
+whose root disk is larger than max_evacuate_local_image_disk_gb from a
+host whose instance disks are local, since the evacuation rebuilds the
+disk from its image and loses its local data. Masakari does neither.
+
+Add [host_failure] recovery_flavor_extra_spec and
+recovery_image_property, read the same way as the [instance_failure]
+options of the same name, and [host_failure]
+max_evacuate_local_image_disk_gb and shared_storage_hosts. When the task
+that prepares the evacuation finds an instance whose flavor, or else
+image, turns recovery off, or an image-backed instance whose root disk
+is over the limit on a host that isn't in shared_storage_hosts, it
+leaves the instance on the host and logs why. An image is read once per
+host failure, a failed read too. A read that times out, can't connect or
+gets a 5xx is tried three times, any other error is not retried, and an
+opt-out set only on the image is not honoured while glance can't be
+read. A flavor with no disk size is logged, and the limit isn't applied
+to it: nova sizes that root disk from the image, which isn't checked
+here, and NFV-VIM also reads only the flavor disk size. Only instances that would otherwise be evacuated are
+checked, so an instance that isn't HA_Enabled costs no image read. If no
+instance is left to evacuate, the host recovery is skipped as before.
+
+An instance left on the host is still ACTIVE in nova, and with
+resume_guests_state_on_host_boot nova starts it again when the host
+boots. That is wanted for an instance over the disk limit, which comes
+back on its host, but not for one that opted out. [host_failure]
+reset_left_instances_to_error sets an opted-out instance whose power
+state is running to error, so nova leaves it down. Nova decides from the
+power state, so this covers a resized or rescued instance too. A stopped
+instance isn't started by nova and keeps its state, as does one over the
+disk limit. A failed reset is logged and the instance is still left.
+
+The flag check moves to MasakariTask so both flows use it. All five
+options are empty, 0 or off by default, which leaves upstream behaviour
+unchanged.
+
+Proposed upstream as https://review.opendev.org/c/openstack/masakari/+/1020486
+This patch must be removed when the masakari version packaged here
+includes it.
+
+Story: 2011913
+Task: 56875
+
+Signed-off-by: Sridhar Kumar Ettkepalli <SridharKumar.Ettkepalli@windriver.com>
+---
+ masakari/conf/engine_driver.py                |  49 +++
+ masakari/engine/drivers/taskflow/base.py      |  78 +++++
+ .../engine/drivers/taskflow/host_failure.py   |  60 ++++
+ .../drivers/taskflow/instance_failure.py      |  72 +----
+ .../taskflow/test_host_failure_flow.py        | 285 ++++++++++++++++++
+ .../taskflow/test_instance_failure_flow.py    |  21 +-
+ 6 files changed, 486 insertions(+), 79 deletions(-)
+
+diff --git a/masakari/conf/engine_driver.py b/masakari/conf/engine_driver.py
+index 87f126c..2ac185e 100644
+--- a/masakari/conf/engine_driver.py
++++ b/masakari/conf/engine_driver.py
+@@ -114,6 +114,55 @@ Keep it above the longest time a monitor's send can take (its API timeout
+ times the attempts) and below the time a failed host takes to boot and
+ start nova-compute again.
+     """),
++
++    cfg.StrOpt('recovery_flavor_extra_spec',
++               default='',
++               help="""
++Flavor extra spec that turns off the evacuation of an instance when it is
++set to false. When the flavor does not set it, the image property named by
++``recovery_image_property`` is used instead. An instance that sets neither
++is evacuated. Empty, the default, means it is not read. The same option in
++``[instance_failure]`` does this for an instance failure.
++    """),
++
++    cfg.StrOpt('recovery_image_property',
++               default='',
++               help="""
++Image property that turns off the evacuation of an instance when it is set
++to false and its flavor does not set ``recovery_flavor_extra_spec``. Empty,
++the default, means it is not read.
++    """),
++
++    cfg.IntOpt('max_evacuate_local_image_disk_gb',
++               default=0,
++               min=0,
++               help="""
++Largest root disk, in GB, of an image-backed instance that is evacuated from
++a host whose instance disks are local. A larger instance is left on the
++failed host, since evacuating it rebuilds the disk from its image on the new
++host and its local data is lost. Volume-backed instances, and instances on a
++host listed in ``shared_storage_hosts``, are not limited. 0, the default,
++means no limit.
++    """),
++
++    cfg.ListOpt('shared_storage_hosts',
++                default=[],
++                help="""
++Hosts whose instance disks are on shared storage, so evacuating an instance
++from them keeps its disk. ``max_evacuate_local_image_disk_gb`` does not apply
++to them.
++    """),
++
++    cfg.BoolOpt('reset_left_instances_to_error',
++                default=False,
++                help="""
++Operators can decide whether a running instance that is left on a failed
++host, as its flavor or image turns recovery off, is set to error. Nova then
++does not start it again when the host boots, which it does with
++``resume_guests_state_on_host_boot``. An instance left as its disk is over
++``max_evacuate_local_image_disk_gb`` keeps its state, so nova can start it
++there. When set to False, the default, the state is left as it is.
++    """),
+ ]
+ 
+ instance_failure_options = [
+diff --git a/masakari/engine/drivers/taskflow/base.py b/masakari/engine/drivers/taskflow/base.py
+index 1602819..c27b5e4 100644
+--- a/masakari/engine/drivers/taskflow/base.py
++++ b/masakari/engine/drivers/taskflow/base.py
+@@ -15,6 +15,8 @@
+ import contextlib
+ import os
+ 
++import eventlet
++from keystoneauth1 import exceptions as keystone_exception
+ from oslo_log import log as logging
+ from oslo_utils import timeutils
+ from stevedore import named
+@@ -34,6 +36,12 @@ from masakari import exception
+ CONF = masakari.conf.CONF
+ PERSISTENCE_BACKEND = CONF.taskflow.connection
+ LOG = logging.getLogger(__name__)
++IMAGE_READ_ATTEMPTS = 3
++IMAGE_READ_RETRY_DELAY_SECONDS = 1
++# A second read can only help when glance did not answer or failed itself.
++IMAGE_READ_RETRY_ERRORS = (keystone_exception.ConnectionError,
++                           keystone_exception.RequestTimeout,
++                           keystone_exception.HttpServerError)
+ 
+ 
+ class MasakariTask(task.Task):
+@@ -54,6 +62,7 @@ class MasakariTask(task.Task):
+         self.context = context
+         self.novaclient = novaclient
+         self.progress = []
++        self._image_properties = {}
+ 
+     def update_details(self, progress_data, progress=0.0):
+         progress_details = {
+@@ -67,6 +76,75 @@ class MasakariTask(task.Task):
+                                                   "progress_details":
+                                                       self.progress})
+ 
++    @staticmethod
++    def _parse_recovery(value, name, instance_uuid):
++        """Return the boolean value of a recovery flag, None if unset."""
++        if value is None:
++            return None
++        # Only true or false, in any case, as NFV-VIM reads them.
++        parsed = {'true': True, 'false': False}.get(str(value).lower())
++        if parsed is None:
++            LOG.warning("Ignoring %(name)s=%(value)s on instance "
++                        "%(instance_uuid)s, expecting true or false.",
++                        {'name': name, 'value': value,
++                         'instance_uuid': instance_uuid})
++        return parsed
++
++    def _get_image_properties(self, image_id):
++        """Return the properties of an image, None if it can't be read.
++
++        A read that times out, can't connect or gets a 5xx is tried
++        IMAGE_READ_ATTEMPTS times; any other error is not retried. The
++        result, a failure too, is kept for the life of the task, so a host
++        failure reads an image once however many instances use it.
++        """
++        if image_id not in self._image_properties:
++            self._image_properties[image_id] = self._read_image(image_id)
++        return self._image_properties[image_id]
++
++    def _read_image(self, image_id):
++        for attempt in range(1, IMAGE_READ_ATTEMPTS + 1):
++            try:
++                return self.novaclient.get_image_properties(self.context,
++                                                            image_id)
++            except IMAGE_READ_RETRY_ERRORS as e:
++                LOG.info("Could not read image %(image)s, attempt "
++                         "%(attempt)d of %(max)d: %(error)s",
++                         {'image': image_id, 'attempt': attempt,
++                          'max': IMAGE_READ_ATTEMPTS, 'error': e})
++                if attempt < IMAGE_READ_ATTEMPTS:
++                    eventlet.sleep(IMAGE_READ_RETRY_DELAY_SECONDS)
++            except Exception as e:
++                LOG.info("Could not read image %(image)s: %(error)s",
++                         {'image': image_id, 'error': e})
++                break
++        return None
++
++    def _recovery_turned_off(self, instance, spec, prop):
++        """Return True if the flavor, or else the image, turns recovery off.
++
++        spec and prop name the flavor extra spec and the image property;
++        an empty name is not read.
++        """
++        recover = None
++        if spec:
++            flavor = getattr(instance, 'flavor', None) or {}
++            recover = self._parse_recovery(
++                (flavor.get('extra_specs') or {}).get(spec), spec, instance.id)
++        # A volume-backed instance has no image.
++        image = getattr(instance, 'image', None)
++        if recover is None and prop and image:
++            properties = self._get_image_properties(image['id'])
++            if properties is None:
++                LOG.warning("Could not read image %(image)s of instance "
++                            "%(instance_uuid)s, recovering it",
++                            {'image': image['id'],
++                             'instance_uuid': instance.id})
++            else:
++                recover = self._parse_recovery(
++                    properties.get(prop), prop, instance.id)
++        return recover is False
++
+ 
+ class SpecialFormatter(formatters.FailureFormatter):
+ 
+diff --git a/masakari/engine/drivers/taskflow/host_failure.py b/masakari/engine/drivers/taskflow/host_failure.py
+index 5a842b9..7a083d3 100644
+--- a/masakari/engine/drivers/taskflow/host_failure.py
++++ b/masakari/engine/drivers/taskflow/host_failure.py
+@@ -39,6 +39,7 @@ CONF = masakari.conf.CONF
+ LOG = logging.getLogger(__name__)
+ ACTION = 'instance:evacuate'
+ # Instance power_state
++RUNNING = 1
+ SHUTDOWN = 4
+ TASKFLOW_CONF = cfg.CONF.taskflow_driver_recovery_flows
+ 
+@@ -135,6 +136,58 @@ class PrepareHAEnabledInstancesTask(base.MasakariTask):
+                                                             novaclient,
+                                                             **kwargs)
+ 
++    def _left_on_host(self, instance, host_name):
++        """Return True if the opt-out or the local disk limit keeps it."""
++        if self._recovery_turned_off(
++                instance, CONF.host_failure.recovery_flavor_extra_spec,
++                CONF.host_failure.recovery_image_property):
++            msg = ("Skipping evacuation of instance '%s' as its flavor or "
++                   "image turns recovery off" % instance.id)
++            LOG.info(msg)
++            self.update_details(msg, 0.5)
++            self._reset_left_instance(instance)
++            return True
++        limit = CONF.host_failure.max_evacuate_local_image_disk_gb
++        flavor = getattr(instance, 'flavor', None) or {}
++        disk = flavor.get('disk') or 0
++        # A volume-backed instance has no image and keeps its disk.
++        if not (limit and getattr(instance, 'image', None) and
++                host_name not in CONF.host_failure.shared_storage_hosts):
++            return False
++        if not disk:
++            # Nova sizes such a root disk from the image, which is not
++            # checked here; NFV-VIM also reads only the flavor disk size.
++            LOG.warning("Flavor of instance '%s' has no disk size, so "
++                        "max_evacuate_local_image_disk_gb is not applied "
++                        "to it", instance.id)
++            return False
++        if disk <= limit:
++            return False
++        # Its state is kept, so nova starts it again when the host boots.
++        msg = ("Skipping evacuation of instance '%(uuid)s' as its "
++               "image-backed disk of %(disk)d GB on a host with local "
++               "instance storage is larger than %(limit)d GB"
++               % {'uuid': instance.id, 'disk': disk, 'limit': limit})
++        LOG.info(msg)
++        self.update_details(msg, 0.5)
++        return True
++
++    def _reset_left_instance(self, instance):
++        """Set an opted-out instance that was running to error."""
++        if not CONF.host_failure.reset_left_instances_to_error:
++            return
++        # On host boot nova restarts a guest whose power state in nova is
++        # running, in any vm_state but error (resized, rescued too).
++        if (getattr(instance, 'OS-EXT-STS:power_state', None) != RUNNING or
++                getattr(instance, 'OS-EXT-STS:vm_state', None) == 'error'):
++            return
++        try:
++            self.novaclient.reset_instance_state(self.context, instance.id)
++        except Exception as e:
++            LOG.warning("Could not set instance '%(uuid)s' left on the "
++                        "host to error: %(error)s",
++                        {'uuid': instance.id, 'error': e})
++
+     def execute(self, host_name, notification_uuid):
+         def _filter_instances(instance_list):
+             ha_enabled_instances = []
+@@ -155,6 +208,13 @@ class PrepareHAEnabledInstancesTask(base.MasakariTask):
+                         self.update_details(msg, 0.4)
+                     continue
+ 
++                # Only check instances that would be evacuated, so an
++                # instance that isn't HA_Enabled costs no image read.
++                if ((is_instance_ha_enabled or
++                        CONF.host_failure.evacuate_all_instances) and
++                        self._left_on_host(instance, host_name)):
++                    continue
++
+                 if is_instance_ha_enabled:
+                     ha_enabled_instances.append(instance)
+                 else:
+diff --git a/masakari/engine/drivers/taskflow/instance_failure.py b/masakari/engine/drivers/taskflow/instance_failure.py
+index 14d5813..8313523 100644
+--- a/masakari/engine/drivers/taskflow/instance_failure.py
++++ b/masakari/engine/drivers/taskflow/instance_failure.py
+@@ -13,8 +13,6 @@
+ #    License for the specific language governing permissions and limitations
+ #    under the License.
+ 
+-import eventlet
+-from keystoneauth1 import exceptions as keystone_exception
+ from oslo_config import cfg
+ from oslo_log import log as logging
+ from oslo_service import loopingcall
+@@ -30,12 +28,6 @@ CONF = masakari.conf.CONF
+ LOG = logging.getLogger(__name__)
+ ACTION = "instance:recovery"
+ TASKFLOW_CONF = cfg.CONF.taskflow_driver_recovery_flows
+-IMAGE_READ_ATTEMPTS = 3
+-IMAGE_READ_RETRY_DELAY_SECONDS = 1
+-# A second read can only help when glance did not answer or failed itself.
+-IMAGE_READ_RETRY_ERRORS = (keystone_exception.ConnectionError,
+-                           keystone_exception.RequestTimeout,
+-                           keystone_exception.HttpServerError)
+ 
+ 
+ class StopInstanceTask(base.MasakariTask):
+@@ -45,66 +37,6 @@ class StopInstanceTask(base.MasakariTask):
+                                                novaclient,
+                                                **kwargs)
+ 
+-    @staticmethod
+-    def _parse_recovery(value, name, instance_uuid):
+-        """Return the boolean value of a recovery flag, None if unset."""
+-        if value is None:
+-            return None
+-        # Only true or false, in any case, as NFV-VIM reads them.
+-        parsed = {'true': True, 'false': False}.get(str(value).lower())
+-        if parsed is None:
+-            LOG.warning("Ignoring %(name)s=%(value)s on instance "
+-                        "%(instance_uuid)s, expecting true or false.",
+-                        {'name': name, 'value': value,
+-                         'instance_uuid': instance_uuid})
+-        return parsed
+-
+-    def _get_image_properties(self, image_id):
+-        """Return the properties of an image, None if it can't be read.
+-
+-        A read that times out, can't connect or gets a 5xx is tried
+-        IMAGE_READ_ATTEMPTS times; any other error is not retried.
+-        """
+-        for attempt in range(1, IMAGE_READ_ATTEMPTS + 1):
+-            try:
+-                return self.novaclient.get_image_properties(self.context,
+-                                                            image_id)
+-            except IMAGE_READ_RETRY_ERRORS as e:
+-                LOG.info("Could not read image %(image)s, attempt "
+-                         "%(attempt)d of %(max)d: %(error)s",
+-                         {'image': image_id, 'attempt': attempt,
+-                          'max': IMAGE_READ_ATTEMPTS, 'error': e})
+-                if attempt < IMAGE_READ_ATTEMPTS:
+-                    eventlet.sleep(IMAGE_READ_RETRY_DELAY_SECONDS)
+-            except Exception as e:
+-                LOG.info("Could not read image %(image)s: %(error)s",
+-                         {'image': image_id, 'error': e})
+-                break
+-        return None
+-
+-    def _recovery_turned_off(self, instance):
+-        """Return True if the flavor, or else the image, turns recovery off."""
+-        spec = CONF.instance_failure.recovery_flavor_extra_spec
+-        prop = CONF.instance_failure.recovery_image_property
+-        recover = None
+-        if spec:
+-            flavor = getattr(instance, 'flavor', None) or {}
+-            recover = self._parse_recovery(
+-                (flavor.get('extra_specs') or {}).get(spec), spec, instance.id)
+-        # A volume-backed instance has no image.
+-        image = getattr(instance, 'image', None)
+-        if recover is None and prop and image:
+-            properties = self._get_image_properties(image['id'])
+-            if properties is None:
+-                LOG.warning("Could not read image %(image)s of instance "
+-                            "%(instance_uuid)s, recovering it",
+-                            {'image': image['id'],
+-                             'instance_uuid': instance.id})
+-            else:
+-                recover = self._parse_recovery(
+-                    properties.get(prop), prop, instance.id)
+-        return recover is False
+-
+     def execute(self, instance_uuid):
+         """Stop the instance for recovery."""
+         instance = self.novaclient.get_server(self.context, instance_uuid)
+@@ -123,7 +55,9 @@ class StopInstanceTask(base.MasakariTask):
+             self.update_details(msg, 1.0)
+             raise exception.SkipInstanceRecoveryException()
+ 
+-        if self._recovery_turned_off(instance):
++        if self._recovery_turned_off(
++                instance, CONF.instance_failure.recovery_flavor_extra_spec,
++                CONF.instance_failure.recovery_image_property):
+             msg = ("Skipping recovery for instance: %(instance_uuid)s as its "
+                    "flavor or image turns recovery off") % {
+                 'instance_uuid': instance_uuid}
+diff --git a/masakari/tests/unit/engine/drivers/taskflow/test_host_failure_flow.py b/masakari/tests/unit/engine/drivers/taskflow/test_host_failure_flow.py
+index 170d344..15687c0 100644
+--- a/masakari/tests/unit/engine/drivers/taskflow/test_host_failure_flow.py
++++ b/masakari/tests/unit/engine/drivers/taskflow/test_host_failure_flow.py
+@@ -21,11 +21,13 @@ import datetime
+ from unittest import mock
+ 
+ import ddt
++from keystoneauth1 import exceptions as keystone_exception
+ from oslo_utils import timeutils
+ 
+ from masakari.compute import nova
+ from masakari import conf
+ from masakari import context
++from masakari.engine.drivers.taskflow import base as taskflow_base
+ from masakari.engine.drivers.taskflow import host_failure
+ from masakari.engine import manager
+ from masakari import exception
+@@ -1108,3 +1110,286 @@ class EndWaitDefaultTestCase(base.TestCase):
+     def test_end_wait_is_off_by_default(self):
+         self.assertFalse(CONF.host_failure.end_wait_when_service_down)
+         self.assertEqual(180, CONF.host_failure.end_wait_max_notification_age)
++
++
++@mock.patch('masakari.compute.nova.novaclient')
++@mock.patch('masakari.engine.drivers.taskflow.base.MasakariTask.'
++            'update_details')
++class PrepareInstancesLimitsTestCase(base.TestCase):
++    """The recovery opt-out and the local disk limit on evacuation."""
++
++    SPEC = 'sw:wrs:auto_recovery'
++    PROP = 'sw_wrs_auto_recovery'
++
++    def setUp(self):
++        super(PrepareInstancesLimitsTestCase, self).setUp()
++        self.ctxt = context.get_admin_context()
++        self.novaclient = nova.API()
++        self.fake_client = fakes.FakeNovaClient()
++        self.host = "fake-host"
++        self.override_config("evacuate_all_instances", True, "host_failure")
++        self.override_config("recovery_flavor_extra_spec", self.SPEC,
++                             "host_failure")
++        self.override_config("recovery_image_property", self.PROP,
++                             "host_failure")
++        self.override_config("max_evacuate_local_image_disk_gb", 60,
++                             "host_failure")
++
++    def _server(self, sid, spec=None, disk=20, image=True, ha_enabled=None,
++                image_id=None):
++        server = self.fake_client.servers.create(
++            id=sid, host=self.host, ha_enabled=ha_enabled)
++        server.flavor = {'disk': disk,
++                         'extra_specs': {} if spec is None
++                         else {self.SPEC: spec}}
++        server.image = {'id': image_id or 'img-%s' % sid} if image else ''
++        return server
++
++    def _prepare(self, image_properties=None, image_error=None):
++        def _image(ctx, image_id):
++            if image_error:
++                raise image_error
++            return (image_properties or {}).get(image_id, {})
++
++        task = host_failure.PrepareHAEnabledInstancesTask(self.ctxt,
++                                                          self.novaclient)
++        with mock.patch.object(self.novaclient, 'get_image_properties',
++                               side_effect=_image) as get_image:
++            task.execute(self.host, uuids.notification)
++        vmoves = objects.VMoveList.get_all_vmoves(self.ctxt,
++                                                  uuids.notification)
++        return sorted(v.instance_uuid for v in vmoves), get_image
++
++    def test_flavor_opt_out_is_left(self, mock_notify, mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        self._server(uuids.off, spec='False')
++        self._server(uuids.on)
++        evacuated, get_image = self._prepare()
++        self.assertEqual([uuids.on], evacuated)
++        mock_notify.assert_any_call(
++            "Skipping evacuation of instance '%s' as its flavor or image "
++            "turns recovery off" % uuids.off, 0.5)
++
++    def test_image_opt_out_is_left(self, mock_notify, mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        self._server(uuids.off)
++        self._server(uuids.on)
++        evacuated, get_image = self._prepare(
++            {'img-%s' % uuids.off: {self.PROP: 'false'}})
++        self.assertEqual([uuids.on], evacuated)
++
++    def test_flavor_true_wins_over_image(self, mock_notify, mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        self._server(uuids.on, spec='true')
++        evacuated, get_image = self._prepare(
++            {'img-%s' % uuids.on: {self.PROP: 'false'}})
++        self.assertEqual([uuids.on], evacuated)
++        get_image.assert_not_called()
++
++    def test_opt_out_wins_over_ha_enabled(self, mock_notify,
++                                          mock_novaclient):
++        self.override_config("evacuate_all_instances", False, "host_failure")
++        mock_novaclient.return_value = self.fake_client
++        self._server(uuids.off, spec='false', ha_enabled=True)
++        self._server(uuids.on, ha_enabled=True)
++        evacuated, get_image = self._prepare()
++        self.assertEqual([uuids.on], evacuated)
++
++    def test_not_ha_enabled_is_not_checked(self, mock_notify,
++                                           mock_novaclient):
++        self.override_config("evacuate_all_instances", False, "host_failure")
++        mock_novaclient.return_value = self.fake_client
++        self._server(uuids.ha, ha_enabled=True)
++        self._server(uuids.other, ha_enabled=False)
++        evacuated, get_image = self._prepare()
++        self.assertEqual([uuids.ha], evacuated)
++        get_image.assert_called_once_with(self.ctxt, 'img-%s' % uuids.ha)
++
++    def test_large_local_image_disk_is_left(self, mock_notify,
++                                            mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        self._server(uuids.big, disk=80)
++        self._server(uuids.limit, disk=60)
++        evacuated, get_image = self._prepare()
++        self.assertEqual([uuids.limit], evacuated)
++        mock_notify.assert_any_call(
++            "Skipping evacuation of instance '%s' as its image-backed disk "
++            "of 80 GB on a host with local instance storage is larger than "
++            "60 GB" % uuids.big, 0.5)
++
++    def test_volume_backed_has_no_limit(self, mock_notify, mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        self._server(uuids.vol, disk=0, image=False)
++        self._server(uuids.vol_big, disk=200, image=False)
++        evacuated, get_image = self._prepare()
++        self.assertEqual(sorted([uuids.vol, uuids.vol_big]),
++                         sorted(evacuated))
++
++    def test_shared_storage_host_has_no_limit(self, mock_notify,
++                                              mock_novaclient):
++        self.override_config("shared_storage_hosts", [self.host],
++                             "host_failure")
++        mock_novaclient.return_value = self.fake_client
++        self._server(uuids.big, disk=500)
++        evacuated, get_image = self._prepare()
++        self.assertEqual([uuids.big], evacuated)
++
++    def test_extra_specs_none_reads_image(self, mock_notify,
++                                          mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        server = self._server(uuids.off)
++        server.flavor = {'disk': 20, 'extra_specs': None}
++        self._server(uuids.on)
++        evacuated, get_image = self._prepare(
++            {'img-%s' % uuids.off: {self.PROP: 'false'}})
++        self.assertEqual([uuids.on], evacuated)
++
++    @mock.patch('eventlet.sleep')
++    def test_unreadable_image_evacuates(self, mock_sleep, mock_notify,
++                                        mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        self._server(uuids.one)
++        evacuated, get_image = self._prepare(
++            image_error=keystone_exception.ConnectTimeout())
++        self.assertEqual([uuids.one], evacuated)
++        self.assertEqual(taskflow_base.IMAGE_READ_ATTEMPTS,
++                         get_image.call_count)
++
++    def test_shared_image_is_read_once(self, mock_notify, mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        for sid in (uuids.one, uuids.two, uuids.three):
++            self._server(sid, image_id='shared')
++        evacuated, get_image = self._prepare({'shared': {self.PROP: 'true'}})
++        self.assertEqual(sorted([uuids.one, uuids.two, uuids.three]),
++                         evacuated)
++        get_image.assert_called_once_with(self.ctxt, 'shared')
++
++    @mock.patch('eventlet.sleep')
++    def test_shared_unreadable_image_is_read_once(self, mock_sleep,
++                                                  mock_notify,
++                                                  mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        for sid in (uuids.one, uuids.two, uuids.three):
++            self._server(sid, image_id='shared')
++        evacuated, get_image = self._prepare(
++            image_error=keystone_exception.ConnectTimeout())
++        self.assertEqual(3, len(evacuated))
++        self.assertEqual(taskflow_base.IMAGE_READ_ATTEMPTS,
++                         get_image.call_count)
++
++    @mock.patch.object(host_failure.LOG, 'warning')
++    def test_flavor_without_disk_size_is_evacuated(self, mock_warning,
++                                                   mock_notify,
++                                                   mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        server = self._server(uuids.one)
++        server.flavor = {'extra_specs': {}}
++        evacuated, get_image = self._prepare()
++        self.assertEqual([uuids.one], evacuated)
++        mock_warning.assert_called_once()
++        self.assertIn(uuids.one, str(mock_warning.call_args))
++
++    def _vm_state(self, sid):
++        return getattr(self.fake_client.servers.get(sid),
++                       'OS-EXT-STS:vm_state')
++
++    def test_left_instances_are_set_to_error(self, mock_notify,
++                                             mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        self.override_config("reset_left_instances_to_error", True,
++                             "host_failure")
++        self._server(uuids.off, spec='False')
++        self._server(uuids.big, disk=80)
++        self._server(uuids.on)
++        evacuated, get_image = self._prepare()
++        self.assertEqual([uuids.on], evacuated)
++        self.assertEqual('error', self._vm_state(uuids.off))
++        # Left as it is, so nova starts it again when the host boots.
++        self.assertEqual('active', self._vm_state(uuids.big))
++        self.assertEqual('active', self._vm_state(uuids.on))
++        self.assertEqual([(uuids.off, 'active')],
++                         self.fake_client.servers.reset_state_calls)
++
++    def test_only_running_opt_outs_are_set_to_error(self, mock_notify,
++                                                    mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        self.override_config("reset_left_instances_to_error", True,
++                             "host_failure")
++        # Nova restarts a guest on host boot from its power state, so a
++        # resized or rescued one that was running is reset too.
++        for sid, state, power in ((uuids.active, 'active', 1),
++                                  (uuids.resized, 'resized', 1),
++                                  (uuids.rescued, 'rescued', 1),
++                                  (uuids.stopped, 'stopped', 4),
++                                  (uuids.paused, 'paused', 3),
++                                  (uuids.error, 'error', 1)):
++            server = self._server(sid, spec='false')
++            setattr(server, 'OS-EXT-STS:vm_state', state)
++            setattr(server, 'OS-EXT-STS:power_state', power)
++        self._server(uuids.on)
++        evacuated, get_image = self._prepare()
++        self.assertEqual([uuids.on], evacuated)
++        self.assertEqual(
++            sorted([(uuids.active, 'active'), (uuids.resized, 'resized'),
++                    (uuids.rescued, 'rescued')]),
++            sorted(self.fake_client.servers.reset_state_calls))
++        self.assertEqual('stopped', self._vm_state(uuids.stopped))
++        self.assertEqual('paused', self._vm_state(uuids.paused))
++
++    def test_left_instances_keep_their_state_by_default(self, mock_notify,
++                                                        mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        self._server(uuids.off, spec='False')
++        self._server(uuids.on)
++        self._prepare()
++        self.assertEqual([], self.fake_client.servers.reset_state_calls)
++
++    @mock.patch.object(host_failure.LOG, 'warning')
++    def test_left_instance_reset_failure_is_logged(self, mock_warning,
++                                                   mock_notify,
++                                                   mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        self.override_config("reset_left_instances_to_error", True,
++                             "host_failure")
++        self._server(uuids.off, spec='False')
++        self._server(uuids.on)
++        with mock.patch.object(self.novaclient, 'reset_instance_state',
++                               side_effect=Exception('409')):
++            evacuated, get_image = self._prepare()
++        self.assertEqual([uuids.on], evacuated)
++        mock_warning.assert_called_once()
++
++    def test_limit_zero_means_no_limit(self, mock_notify, mock_novaclient):
++        self.override_config("max_evacuate_local_image_disk_gb", 0,
++                             "host_failure")
++        mock_novaclient.return_value = self.fake_client
++        self._server(uuids.big, disk=500)
++        evacuated, get_image = self._prepare()
++        self.assertEqual([uuids.big], evacuated)
++
++    def test_all_left_skips_the_host(self, mock_notify, mock_novaclient):
++        mock_novaclient.return_value = self.fake_client
++        self._server(uuids.off, spec='false')
++        self._server(uuids.big, disk=80)
++        task = host_failure.PrepareHAEnabledInstancesTask(self.ctxt,
++                                                          self.novaclient)
++        with mock.patch.object(self.novaclient, 'get_image_properties',
++                               return_value={}):
++            self.assertRaises(exception.SkipHostRecoveryException,
++                              task.execute, self.host, uuids.notification)
++
++    def test_defaults_change_nothing(self, mock_notify, mock_novaclient):
++        for opt in ('recovery_flavor_extra_spec', 'recovery_image_property',
++                    'max_evacuate_local_image_disk_gb',
++                    'shared_storage_hosts'):
++            CONF.clear_override(opt, 'host_failure')
++        self.assertEqual('', CONF.host_failure.recovery_flavor_extra_spec)
++        self.assertEqual('', CONF.host_failure.recovery_image_property)
++        self.assertEqual(0, CONF.host_failure.max_evacuate_local_image_disk_gb)
++        self.assertEqual([], CONF.host_failure.shared_storage_hosts)
++        mock_novaclient.return_value = self.fake_client
++        self._server(uuids.off, spec='false', disk=500)
++        evacuated, get_image = self._prepare(
++            {'img-%s' % uuids.off: {self.PROP: 'false'}})
++        self.assertEqual([uuids.off], evacuated)
++        get_image.assert_not_called()
+diff --git a/masakari/tests/unit/engine/drivers/taskflow/test_instance_failure_flow.py b/masakari/tests/unit/engine/drivers/taskflow/test_instance_failure_flow.py
+index 95a3c99..3d40a5e 100644
+--- a/masakari/tests/unit/engine/drivers/taskflow/test_instance_failure_flow.py
++++ b/masakari/tests/unit/engine/drivers/taskflow/test_instance_failure_flow.py
+@@ -23,6 +23,7 @@ from keystoneauth1 import exceptions as keystone_exception
+ 
+ from masakari.compute import nova
+ from masakari import context
++from masakari.engine.drivers.taskflow import base as taskflow_base
+ from masakari.engine.drivers.taskflow import instance_failure
+ from masakari import exception
+ from masakari.tests.unit import base
+@@ -501,7 +502,7 @@ class InstanceFailureRecoveryFlagTestCase(base.TestCase):
+         self.server.image = {'id': 'fake-image'}
+         self._assert_skipped(mock_notify, {self.PROP: 'false'})
+ 
+-    @mock.patch.object(instance_failure.LOG, 'warning')
++    @mock.patch.object(taskflow_base.LOG, 'warning')
+     def test_bad_flavor_value_falls_back_to_image(self, mock_warning,
+                                                   mock_notify,
+                                                   mock_novaclient):
+@@ -510,7 +511,7 @@ class InstanceFailureRecoveryFlagTestCase(base.TestCase):
+         self._assert_skipped(mock_notify, {self.PROP: 'false'})
+         mock_warning.assert_called_once()
+ 
+-    @mock.patch.object(instance_failure.LOG, 'warning')
++    @mock.patch.object(taskflow_base.LOG, 'warning')
+     def test_only_true_or_false_count(self, mock_warning, mock_notify,
+                                       mock_novaclient):
+         # NFV-VIM reads only true or false; off, no, 0 and the like are
+@@ -535,7 +536,7 @@ class InstanceFailureRecoveryFlagTestCase(base.TestCase):
+         self._execute({})
+         self._assert_stopped()
+ 
+-    @mock.patch.object(instance_failure.LOG, 'warning')
++    @mock.patch.object(taskflow_base.LOG, 'warning')
+     def test_bad_image_value_recovers(self, mock_warning, mock_notify,
+                                       mock_novaclient):
+         mock_novaclient.return_value = self.fake_client
+@@ -544,7 +545,7 @@ class InstanceFailureRecoveryFlagTestCase(base.TestCase):
+         self._assert_stopped()
+         mock_warning.assert_called_once()
+ 
+-    @mock.patch.object(instance_failure.LOG, 'warning')
++    @mock.patch.object(taskflow_base.LOG, 'warning')
+     @mock.patch('eventlet.sleep')
+     def test_image_error_recovers(self, mock_sleep, mock_warning,
+                                   mock_notify, mock_novaclient):
+@@ -561,7 +562,7 @@ class InstanceFailureRecoveryFlagTestCase(base.TestCase):
+         mock_sleep.assert_not_called()
+         self.assertEqual(3, mock_warning.call_count)
+ 
+-    @mock.patch.object(instance_failure.LOG, 'warning')
++    @mock.patch.object(taskflow_base.LOG, 'warning')
+     @mock.patch('eventlet.sleep')
+     def test_image_timeout_recovers(self, mock_sleep, mock_warning,
+                                     mock_notify, mock_novaclient):
+@@ -572,7 +573,7 @@ class InstanceFailureRecoveryFlagTestCase(base.TestCase):
+             setattr(self.server, 'OS-EXT-STS:vm_state', 'active')
+             self._set()
+             get_image = self._execute(image_error=error)
+-            self.assertEqual(instance_failure.IMAGE_READ_ATTEMPTS,
++            self.assertEqual(taskflow_base.IMAGE_READ_ATTEMPTS,
+                              get_image.call_count)
+             self._assert_stopped()
+         self.assertEqual(3, mock_warning.call_count)
+@@ -591,9 +592,9 @@ class InstanceFailureRecoveryFlagTestCase(base.TestCase):
+                               task.execute, self.instance_id)
+         self.assertEqual(2, get_image.call_count)
+         mock_sleep.assert_called_once_with(
+-            instance_failure.IMAGE_READ_RETRY_DELAY_SECONDS)
++            taskflow_base.IMAGE_READ_RETRY_DELAY_SECONDS)
+ 
+-    @mock.patch.object(instance_failure.LOG, 'warning')
++    @mock.patch.object(taskflow_base.LOG, 'warning')
+     @mock.patch('eventlet.sleep')
+     def test_image_read_gives_up_after_the_attempts(
+             self, mock_sleep, mock_warning, mock_notify, mock_novaclient):
+@@ -601,9 +602,9 @@ class InstanceFailureRecoveryFlagTestCase(base.TestCase):
+         self._set()
+         get_image = self._execute(
+             image_error=keystone_exception.ConnectTimeout())
+-        self.assertEqual(instance_failure.IMAGE_READ_ATTEMPTS,
++        self.assertEqual(taskflow_base.IMAGE_READ_ATTEMPTS,
+                          get_image.call_count)
+-        self.assertEqual(instance_failure.IMAGE_READ_ATTEMPTS - 1,
++        self.assertEqual(taskflow_base.IMAGE_READ_ATTEMPTS - 1,
+                          mock_sleep.call_count)
+         mock_warning.assert_called_once()
+         self._assert_stopped()
+-- 
+2.34.1
+

@@ -10,6 +10,7 @@ from sysinv.helm import common
 from sysinv.tests.db import base as dbbase
 from sysinv.tests.db import utils as dbutils
 from sysinv.tests.helm import base
+import yaml
 
 from k8sapp_openstack.common import constants as app_constants
 from k8sapp_openstack.helm import masakari
@@ -23,6 +24,114 @@ class MasakariHelmTestCase(test_plugins.K8SAppOpenstackAppMixin,
         self.app = dbutils.create_test_app(name=self.app_name)
 
 
+NOVA_BACKEND = 'k8sapp_openstack.helm.masakari.is_nova_ephemeral_ceph_enabled'
+NOVA_PVC = 'k8sapp_openstack.helm.masakari.MasakariHelm._resolve_nova_pvc_overrides'
+NOVA_NFS = ('k8sapp_openstack.helm.masakari.MasakariHelm.'
+            '_get_instances_nfs_shares_config')
+
+
+class MasakariHostFailureOverrideTest(dbbase.ControllerHostTestCase):
+    """Where the evacuation disk limit applies."""
+
+    def setUp(self):
+        super(MasakariHostFailureOverrideTest, self).setUp()
+        self.masakari = masakari.MasakariHelm(mock.Mock(dbapi=self.dbapi))
+
+    def _overrides(self, ceph=False, pvc=None, nfs=None):
+        with mock.patch(NOVA_BACKEND, return_value=ceph), \
+                mock.patch(NOVA_PVC, return_value=pvc or {}), \
+                mock.patch(NOVA_NFS, return_value=nfs or {}):
+            return self.masakari._get_host_failure_overrides()
+
+    def test_host_path_keeps_limit(self):
+        self.assertEqual(self._overrides(), {})
+
+    def test_ceph_has_no_limit(self):
+        self.assertEqual(self._overrides(ceph=True),
+                         {'max_evacuate_local_image_disk_gb': 0})
+
+    def test_pvc_has_no_limit(self):
+        self.assertEqual(self._overrides(pvc={'enabled': True}),
+                         {'max_evacuate_local_image_disk_gb': 0})
+
+    def test_nfs_has_no_limit(self):
+        self.assertEqual(self._overrides(nfs={'enabled': True}),
+                         {'max_evacuate_local_image_disk_gb': 0})
+
+    def test_remote_storage_label_ignored(self):
+        dbutils.create_test_label(host_id=self.host.id,
+                                  label_key=common.LABEL_REMOTE_STORAGE,
+                                  label_value=common.LABEL_VALUE_ENABLED)
+        self.assertEqual(self._overrides(), {})
+
+    def test_in_conf_overrides(self):
+        with mock.patch(NOVA_BACKEND, return_value=True), \
+                mock.patch(NOVA_PVC, return_value={}), \
+                mock.patch(NOVA_NFS, return_value={}):
+            conf = self.masakari._get_conf_overrides()
+        self.assertEqual(conf['masakari']['host_failure'],
+                         {'max_evacuate_local_image_disk_gb': 0})
+        self.assertEqual(conf['masakari']['DEFAULT']['masakari_api_listen'],
+                         '::')
+
+
+class MasakariNovaStorageConfTest(MasakariHelmTestCase,
+                                  dbbase.ControllerHostTestCase):
+    """The disk limit follows the nova chart storage_conf."""
+
+    def setUp(self):
+        super(MasakariNovaStorageConfTest, self).setUp()
+        self.masakari = masakari.MasakariHelm(mock.Mock(dbapi=self.dbapi))
+
+    def _nova_first(self, backend=None):
+        user = ''
+        if backend:
+            user = yaml.safe_dump({'storage_conf': {
+                'storage_backends': [{'name': backend, 'enabled': True}],
+                'volume_storage_class_priority': [backend]}})
+        dbutils.create_test_helm_overrides(
+            app_id=self.app.id, name=app_constants.HELM_CHART_NOVA,
+            namespace=common.HELM_NS_OPENSTACK, user_overrides=user)
+
+    def test_default_keeps_limit(self):
+        self._nova_first()
+        self.assertEqual(self.masakari._get_host_failure_overrides(), {})
+
+    def test_host_path_keeps_limit(self):
+        self._nova_first(app_constants.HOST_PATH_BACKEND_NAME)
+        self.assertEqual(self.masakari._get_host_failure_overrides(), {})
+
+    def test_nfs_has_no_limit(self):
+        self._nova_first(app_constants.NFS_BACKEND_NAME)
+        self.assertEqual(self.masakari._get_host_failure_overrides(),
+                         {'max_evacuate_local_image_disk_gb': 0})
+
+    @mock.patch('k8sapp_openstack.utils.get_available_volume_backends',
+                return_value={})
+    def test_pvc_has_no_limit(self, _classes):
+        # The storage class isn't resolved here; pvc is still nova's backend.
+        self._nova_first(app_constants.PVC_BACKEND_NAME)
+        self.assertEqual(self.masakari._get_host_failure_overrides(),
+                         {'max_evacuate_local_image_disk_gb': 0})
+
+    @mock.patch('k8sapp_openstack.utils.is_ceph_backend_available',
+                return_value=(True, None))
+    def test_ceph_has_no_limit(self, _rook):
+        self._nova_first(app_constants.NOVA_CEPH_BACKEND_NAME)
+        self.assertEqual(self.masakari._get_host_failure_overrides(),
+                         {'max_evacuate_local_image_disk_gb': 0})
+
+    @mock.patch('k8sapp_openstack.utils.is_ceph_backend_available',
+                return_value=(False, None))
+    def test_ceph_without_rook_keeps_limit(self, _rook):
+        # nova falls back to local disks, so the limit stays.
+        self._nova_first(app_constants.NOVA_CEPH_BACKEND_NAME)
+        self.assertEqual(self.masakari._get_host_failure_overrides(), {})
+
+
+@mock.patch(NOVA_NFS, return_value={})
+@mock.patch(NOVA_PVC, return_value={})
+@mock.patch(NOVA_BACKEND, return_value=False)
 class MasakariGetOverrideTest(MasakariHelmTestCase,
                               dbbase.ControllerHostTestCase):
     @mock.patch('k8sapp_openstack.utils.is_openstack_https_ready',
@@ -136,8 +245,10 @@ class MasakariGetOverrideTest(MasakariHelmTestCase,
                 },
             },
         })
-        # conf carries only the api bind host, not a keystone_authtoken cafile.
-        self.assertEqual(list(overrides['conf']['masakari']), ['DEFAULT'])
+        # conf carries the api bind host and the host_failure disk limit,
+        # not a keystone_authtoken cafile.
+        self.assertEqual(sorted(overrides['conf']['masakari']),
+                         ['DEFAULT', 'host_failure'])
         self.assertNotIn('certificates', overrides['manifests'])
 
 

@@ -1,2 +1,3 @@
 0001-Skip-recovery-of-an-instance-that-turned-it-off.patch
 0002-End-the-host-failure-wait-once-nova-shows-the-servic.patch
+0003-Skip-evacuating-instances-that-opted-out-or-have-big.patch

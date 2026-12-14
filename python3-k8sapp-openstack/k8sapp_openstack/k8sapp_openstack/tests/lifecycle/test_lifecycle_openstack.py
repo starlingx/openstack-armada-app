@@ -1009,6 +1009,17 @@ class OpenstackAppLifecycleOperatorTest(dbbase.BaseHostTestCase):
             self.lifecycle._post_update_image_actions,
         ]
 
+        class FakeHookInfo(mock.Mock):
+            """Mock hook_info: a field set to an exception raises it when read."""
+            def __getattribute__(self, name):
+                value = super().__getattribute__(name)
+                if not name.startswith('_') and \
+                        name in object.__getattribute__(self, '__dict__') and \
+                        (isinstance(value, BaseException) or
+                        (isinstance(value, type) and issubclass(value, BaseException))):
+                    raise value
+                return value
+
         operation_cases = [
             {
                 'hook_info': mock.Mock(
@@ -1082,16 +1093,34 @@ class OpenstackAppLifecycleOperatorTest(dbbase.BaseHostTestCase):
                 ]
             },
             {
-                'hook_info': mock.Mock(
+                'hook_info': FakeHookInfo(
                     lifecycle_type=LifecycleConstants.APP_LIFECYCLE_TYPE_RESOURCE,
                     operation=constants.APP_RECOVER_OP,
+                    relative_timing=NotImplementedError(
+                        "Cannot load 'relative_timing' in the base class"),
                 ),
                 'assertions': [
                     self.lifecycle._create_app_specific_resources_pre_apply.assert_not_called,
                     self.lifecycle._delete_app_specific_resources_post_remove.assert_not_called,
                     self.lifecycle._recover_actions.assert_called_once,
-                ]
+                ],
+                # recover should not require 'relative_timing' to be set
+                'except': None
             },
+            {
+                'hook_info': FakeHookInfo(
+                    lifecycle_type=LifecycleConstants.APP_LIFECYCLE_TYPE_RESOURCE,
+                    operation=constants.APP_APPLY_OP,
+                    relative_timing=NotImplementedError(
+                            "Cannot load 'relative_timing' in the base class")
+                ),
+                'assertions': [
+                    self.lifecycle._create_app_specific_resources_pre_apply.assert_not_called,
+                    self.lifecycle._delete_app_specific_resources_post_remove.assert_not_called,
+                    self.lifecycle._recover_actions.assert_not_called,
+                ],
+                'except': NotImplementedError
+            }
         ]
 
         semantic_cases = [
@@ -1177,7 +1206,15 @@ class OpenstackAppLifecycleOperatorTest(dbbase.BaseHostTestCase):
 
         for case in cases:
             hook_info = case['hook_info']
-            self.lifecycle.app_lifecycle_actions(None, 'conductor_obj_test', None, app, hook_info)
+            expected = case.get('except')
+            try:
+                self.lifecycle.app_lifecycle_actions(None, 'conductor_obj_test', None, app, hook_info)
+            except Exception as e:
+                self.assertIsNotNone(expected, "unexpected %r in case except" % e)
+                self.assertTrue(issubclass(expected, BaseException))
+                self.assertIsInstance(e, expected)
+            else:
+                self.assertIsNone(expected, "expected %r was not raised" % expected)
 
             for assertion in case['assertions']:
                 assertion()

@@ -1399,5 +1399,65 @@ manifests:
   secret_registry: true
   service_ingress_api: true
   service_api: true
-extraObjects: []
+# Gateway API, off by default. Nothing below renders unless an operator sets
+# gatewayApi.enabled=true and both gatewayApi.parentRef values, and the plugin has
+# filled gatewayApi.listeners (needs endpoint_domain and a certificate).
+gatewayApi:
+  enabled: false
+  parentRef:
+    name: ""
+    namespace: ""
+  # Filled by the keystone plugin (helm/keystone.py).
+  listeners: []
+extraObjects:
+  stx-gateway-api: |
+    {{- $gw := .Values.gatewayApi | default dict }}
+    {{- $parent := dig "parentRef" dict $gw }}
+    {{- $host := dig "public" "host" "" (.Values.endpoints.identity.host_fqdn_override | default dict) }}
+    {{- if and (dig "enabled" false $gw) (dig "listeners" list $gw) (dig "name" "" $parent) (dig "namespace" "" $parent) }}
+    apiVersion: gateway.networking.k8s.io/v1
+    kind: ListenerSet
+    metadata:
+      name: stx-openstack-listeners
+      namespace: {{ .Release.Namespace }}
+    spec:
+      parentRef:
+        group: gateway.networking.k8s.io
+        kind: Gateway
+        name: {{ $parent.name | quote }}
+        namespace: {{ $parent.namespace | quote }}
+      listeners:
+      {{- range $gw.listeners }}
+        - name: {{ .name }}
+          hostname: {{ .hostname | quote }}
+          port: 443
+          protocol: HTTPS
+          tls:
+            mode: Terminate
+            certificateRefs:
+              - name: {{ .secret }}
+      {{- end }}
+    {{- if $host }}
+    ---
+    apiVersion: gateway.networking.k8s.io/v1
+    kind: HTTPRoute
+    metadata:
+      name: keystone
+      namespace: {{ .Release.Namespace }}
+    spec:
+      parentRefs:
+        - group: gateway.networking.k8s.io
+          kind: ListenerSet
+          name: stx-openstack-listeners
+          sectionName: keystone-https
+      hostnames:
+        - {{ $host | quote }}
+      rules:
+        - backendRefs:
+            - name: keystone-api
+              port: 5000
+          timeouts:
+            request: 60s
+    {{- end }}
+    {{- end }}
 ...

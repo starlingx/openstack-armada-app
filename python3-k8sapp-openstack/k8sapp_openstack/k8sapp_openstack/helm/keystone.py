@@ -8,14 +8,17 @@ import os
 
 from oslo_log import log as logging
 from six.moves import configparser
+from sysinv.common import constants
 from sysinv.common import exception
 from sysinv.db import api as dbapi
 from sysinv.helm import common
 
 from k8sapp_openstack.common import constants as app_constants
 from k8sapp_openstack.helm import openstack
+from k8sapp_openstack.utils import find_openstack_app
 from k8sapp_openstack.utils import get_dex_issuer_url
 from k8sapp_openstack.utils import get_external_service_url
+from k8sapp_openstack.utils import get_services_fqdn_pattern
 from k8sapp_openstack.utils import is_dex_federation_enabled
 
 LOG = logging.getLogger(__name__)
@@ -34,6 +37,34 @@ class KeystoneHelm(openstack.OpenstackBaseHelm):
 
     DEFAULT_DOMAIN_NAME = 'default'
 
+    # Public HTTPS listeners offered to the Gateway API ListenerSet, one row
+    # per public hostname: (hostname service name, Secret, chart that must be
+    # enabled). The listener name is '<hostname service name>-https'. The
+    # Secret is the public TLS Secret of the matching chart and is not always
+    # named after the hostname (see novncproxy). The Secrets are created by the
+    # openstack-helm secret-ingress-tls templates. Upstream change 993645
+    # removes those templates, so a chart pin past it no longer creates the
+    # Secrets and each listener would report an unresolved certificate
+    # reference.
+    GATEWAY_API_LISTENER_TABLE = (
+        ('keystone', 'keystone-tls-public', app_constants.HELM_CHART_KEYSTONE),
+        ('glance', 'glance-tls-public', app_constants.HELM_CHART_GLANCE),
+        ('cinder', 'cinder-tls-public', app_constants.HELM_CHART_CINDER),
+        ('nova', 'nova-tls-public', app_constants.HELM_CHART_NOVA),
+        ('nova-api-internal', 'nova-tls-public', app_constants.HELM_CHART_NOVA),
+        ('novncproxy', 'nova-novncproxy-tls-public', app_constants.HELM_CHART_NOVA),
+        ('neutron', 'neutron-tls-public', app_constants.HELM_CHART_NEUTRON),
+        ('heat', 'heat-tls-public', app_constants.HELM_CHART_HEAT),
+        ('cloudformation', 'cloudformation-tls-public', app_constants.HELM_CHART_HEAT),
+        ('placement', 'placement-tls-public', app_constants.HELM_CHART_PLACEMENT),
+        ('horizon', 'horizon-tls-public', app_constants.HELM_CHART_HORIZON),
+        ('aodh', 'aodh-tls-public', app_constants.HELM_CHART_AODH),
+        ('masakari', 'masakari-tls-public', app_constants.HELM_CHART_MASAKARI),
+        ('barbican', 'barbican-tls-public', app_constants.HELM_CHART_BARBICAN),
+        ('gnocchi', 'gnocchi-tls-public', app_constants.HELM_CHART_GNOCCHI),
+        ('ironic', 'ironic-tls-public', app_constants.HELM_CHART_IRONIC),
+    )
+
     def get_overrides(self, namespace=None):
         overrides = {
             common.HELM_NS_OPENSTACK: {
@@ -41,6 +72,11 @@ class KeystoneHelm(openstack.OpenstackBaseHelm):
                 'conf': self._get_conf_overrides(),
                 'endpoints': self._get_endpoints_overrides(),
                 'network': self._get_network_overrides(),
+                # Always emitted. The template that consumes it is off by
+                # default and an operator override is merged after this one.
+                'gatewayApi': {
+                    'listeners': self._get_gateway_api_listeners(),
+                },
             }
         }
 
@@ -59,6 +95,45 @@ class KeystoneHelm(openstack.OpenstackBaseHelm):
                                                  namespace=namespace)
         else:
             return overrides
+
+    def _get_gateway_api_listeners(self):
+        """Build the public HTTPS listeners for the Gateway API ListenerSet.
+
+        Returns an empty list when no endpoint domain is configured or when
+        HTTPS is not ready, so that no listener is ever created without a
+        hostname and a certificate. The check for HTTPS is system wide. The
+        Secrets are not looked up because other charts create theirs in the
+        same apply. Rows whose chart is disabled are skipped.
+
+        :returns: list of dicts with the keys name, hostname and secret
+        """
+        endpoint_domain = self._get_service_parameter(
+            constants.SERVICE_TYPE_OPENSTACK,
+            constants.SERVICE_PARAM_SECTION_OPENSTACK_HELM,
+            constants.SERVICE_PARAM_NAME_ENDPOINT_DOMAIN)
+        if endpoint_domain is None:
+            return []
+
+        if not self._is_openstack_https_ready(self.SERVICE_NAME):
+            return []
+
+        fqdn_pattern = get_services_fqdn_pattern()
+        app_name = find_openstack_app(self.dbapi).name
+        listeners = []
+        for service_name, secret, chart in self.GATEWAY_API_LISTENER_TABLE:
+            operator = self._get_chart_operator(chart)
+            if not operator._is_enabled(app_name, chart,
+                                        common.HELM_NS_OPENSTACK):
+                continue
+            listeners.append({
+                'name': '%s-https' % service_name,
+                'hostname': fqdn_pattern.format(
+                    service_name=service_name,
+                    endpoint_domain=str(endpoint_domain.value),
+                ).lower(),
+                'secret': secret,
+            })
+        return listeners
 
     def _get_pod_overrides(self):
         overrides = {

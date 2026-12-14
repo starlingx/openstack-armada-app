@@ -3002,6 +3002,163 @@ def get_mariadb_chart_version(app_name, app_version):
         return None
 
 
+def get_helmrelease_chart_name(app_name, app_version, release_dir):
+    """Get the chart name a HelmRelease uses in a given application version.
+
+    Reads the HelmRelease manifest synced on the system for the specified
+    application version and returns 'spec.chart.spec.chart'.
+
+    Args:
+        app_name (str): The application name.
+        app_version (str): The application version whose manifests will
+            be inspected.
+        release_dir (str): The manifest directory of the HelmRelease
+            (e.g. 'cinder').
+
+    Returns:
+        str or None: The chart name, or None if it could not be determined
+            (e.g. manifest missing or malformed).
+    """
+    manifests_fqpn = cutils.generate_synced_fluxcd_manifests_fqpn(
+        app_name, app_version)
+    helmrelease_path = os.path.join(
+        manifests_fqpn, release_dir, "helmrelease.yaml")
+
+    try:
+        with open(helmrelease_path, "r", encoding="utf-8") as f:
+            helmrelease = yaml.safe_load(f)
+        return helmrelease["spec"]["chart"]["spec"]["chart"]
+    except (FileNotFoundError, KeyError, TypeError, yaml.YAMLError) as e:
+        LOG.warning(
+            f"Could not determine the chart name of {release_dir} for "
+            f"{app_name} {app_version} from '{helmrelease_path}': {e}"
+        )
+        return None
+
+
+def delete_helmrelease_for_chart_rename(
+        release, desired_chart, namespace=app_constants.HELM_NS_OPENSTACK,
+        timeout=120, interval=2):
+    """Delete a suspended HelmRelease whose chart name is about to change.
+
+    When the chart name of a HelmRelease changes, Flux uninstalls the
+    existing Helm release before installing the new one. The uninstall
+    runs the pre-delete hooks of the chart and recreates every resource.
+    Flux skips the uninstall when the HelmRelease is suspended at the
+    time it is deleted, and a new HelmRelease with an empty history over
+    an existing Helm release is adopted through an upgrade instead.
+
+    The HelmRelease is acted on only when it exists and its live chart
+    name differs from ``desired_chart``. Kubernetes API errors are logged
+    and reported through the return value, not raised. The caller must
+    treat None as a failure: going on to the apply with the HelmRelease
+    still present would trigger the uninstall this function avoids.
+
+    Args:
+        release (str): The HelmRelease name.
+        desired_chart (str): The chart name of the new application version.
+        namespace (str): The HelmRelease namespace.
+        timeout (int): Seconds to wait for the object to be gone.
+        interval (int): Seconds between checks.
+
+    Returns:
+        bool or None: True if the HelmRelease was deleted, False if there
+            was nothing to do, None if it failed. A failure is logged and
+            nothing is deleted when the suspend cannot be verified or the
+            finalizer cannot be cleared before the delete.
+    """
+    kube = kubernetes.KubeOperator()
+    crd = (constants.FLUXCD_CRD_HELM_REL_GROUP,
+           constants.FLUXCD_CRD_HELM_REL_VERSION,
+           namespace,
+           constants.FLUXCD_CRD_HELM_REL_PLURAL)
+
+    try:
+        # Returns None when the object does not exist and raises on any
+        # other error.
+        obj = kube.get_custom_resource(*crd, release)
+    except Exception as e:
+        LOG.error(f"Failed to read HelmRelease {namespace}/{release}: {e}")
+        return None
+    if not obj:
+        LOG.info(f"HelmRelease {namespace}/{release} not found, "
+                 f"nothing to do")
+        return False
+
+    live_chart = obj["spec"]["chart"]["spec"]["chart"]
+    if live_chart == desired_chart:
+        LOG.info(f"HelmRelease {namespace}/{release} already uses chart "
+                 f"{desired_chart}, nothing to do")
+        return False
+
+    was_suspended = bool(obj["spec"].get("suspend"))
+    LOG.info(f"HelmRelease {namespace}/{release} chart changes from "
+             f"{live_chart} to {desired_chart}: deleting it while "
+             f"suspended so the Helm release is kept "
+             f"(already suspended: {was_suspended})")
+
+    try:
+        kube.patch_custom_resource(*crd, release, {"spec": {"suspend": True}})
+        current = kube.get_custom_resource(*crd, release)
+    except Exception as e:
+        LOG.error(f"Failed to suspend HelmRelease {namespace}/{release}: "
+                  f"{e}")
+        return None
+    if current and not current["spec"].get("suspend"):
+        LOG.error(f"HelmRelease {namespace}/{release} is not suspended, "
+                  f"refusing to delete it")
+        return None
+
+    if not was_suspended:
+        # The controller may still hold the object as not suspended, and
+        # would then uninstall on delete. Without the finalizer it cannot.
+        if not _clear_helmrelease_finalizer(kube, namespace, release):
+            LOG.error(f"Could not clear the finalizer of HelmRelease "
+                      f"{namespace}/{release}, refusing to delete it")
+            return None
+
+    try:
+        kube.delete_custom_resource(*crd, release)
+    except Exception as e:
+        LOG.error(f"Failed to delete HelmRelease {namespace}/{release}: "
+                  f"{e}")
+        return None
+
+    deadline = time.time() + timeout
+    while True:
+        try:
+            present = kube.get_custom_resource(*crd, release)
+        except Exception as e:
+            LOG.error(f"Failed to check whether HelmRelease "
+                      f"{namespace}/{release} is gone: {e}")
+            return None
+        if not present:
+            break
+        if time.time() > deadline:
+            LOG.warning(f"HelmRelease {namespace}/{release} still present "
+                        f"after {timeout}s, clearing its finalizer")
+            if not _clear_helmrelease_finalizer(kube, namespace, release):
+                LOG.error(f"Could not clear the finalizer of HelmRelease "
+                          f"{namespace}/{release}")
+                return None
+            time.sleep(interval)
+            try:
+                present = kube.get_custom_resource(*crd, release)
+            except Exception as e:
+                LOG.error(f"Failed to check whether HelmRelease "
+                          f"{namespace}/{release} is gone: {e}")
+                return None
+            if present:
+                LOG.error(f"HelmRelease {namespace}/{release} still "
+                          f"present after the finalizer was cleared")
+                return None
+            break
+        time.sleep(interval)
+
+    LOG.info(f"HelmRelease {namespace}/{release} deleted")
+    return True
+
+
 def force_app_reconciliation(app_op: kube_app.AppOperator,
                              app: kube_app.AppOperator.Application,
                              exclude_charts: list = None):

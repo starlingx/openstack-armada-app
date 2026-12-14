@@ -454,7 +454,66 @@ class OpenstackAppLifecycleOperatorTest(dbbase.BaseHostTestCase):
         self.lifecycle._pre_update_actions(app)
 
         self.lifecycle._pre_update_backup_actions.assert_called_once_with(app)
-        self.lifecycle._pre_update_cleanup_actions.assert_called_once()
+        self.lifecycle._pre_update_cleanup_actions.assert_called_once_with(
+            app)
+
+    @mock.patch('k8sapp_openstack.utils.get_app_version_list',
+                return_value=['25.03-0', '25.09-0'])
+    def test__pre_update_actions_update_op_order(self, *_):
+        """The cleanup actions run after the backup actions
+        """
+        app = mock.MagicMock()
+        app.name = 'stx-openstack'
+        app.sync_imgfile = ("/opt/platform/fluxcd/<stx version>/stx-openstack/"
+                            "25.03-0/stx-openstack-images.yaml")
+        calls = mock.Mock()
+        self.lifecycle._pre_update_backup_actions = calls.backup
+        self.lifecycle._pre_update_cleanup_actions = calls.cleanup
+
+        self.lifecycle._pre_update_actions(app)
+
+        self.assertEqual(
+            [mock.call.backup(app), mock.call.cleanup(app)],
+            calls.mock_calls)
+
+    def test__pre_update_cleanup_actions_deletes_cinder_helmrelease(self):
+        """The cleanup actions delete the Cinder HelmRelease for the app
+        """
+        app = mock.MagicMock()
+        self.lifecycle._delete_cinder_helmrelease_for_chart_rename = \
+            mock.Mock()
+
+        self.lifecycle._pre_update_cleanup_actions(app)
+
+        self.lifecycle._delete_cinder_helmrelease_for_chart_rename.\
+            assert_called_once_with(app)
+
+    @mock.patch('k8sapp_openstack.utils.get_app_version_list',
+                return_value=['25.03-0', '25.09-0'])
+    def test__pre_update_actions_deletes_helmrelease_after_backup(self, *_):
+        """The HelmRelease is deleted after the backup actions and a
+        KubeAppApplyFailure from the deletion aborts the update
+        """
+        app = mock.MagicMock()
+        app.name = 'stx-openstack'
+        app.sync_imgfile = ("/opt/platform/fluxcd/<stx version>/stx-openstack/"
+                            "25.03-0/stx-openstack-images.yaml")
+        calls = mock.Mock()
+        self.lifecycle._pre_update_backup_actions = calls.backup
+        self.lifecycle._delete_cinder_helmrelease_for_chart_rename = \
+            calls.rename
+
+        self.lifecycle._pre_update_actions(app)
+
+        self.assertEqual(
+            [mock.call.backup(app), mock.call.rename(app)],
+            calls.mock_calls)
+
+        calls.rename.side_effect = exception.KubeAppApplyFailure(
+            name='stx-openstack', version='26.10-0', reason='boom')
+        self.assertRaises(
+            exception.KubeAppApplyFailure,
+            self.lifecycle._pre_update_actions, app)
 
     @mock.patch('k8sapp_openstack.utils.get_app_version_list',
                 return_value=['25.03-0'])
@@ -472,6 +531,109 @@ class OpenstackAppLifecycleOperatorTest(dbbase.BaseHostTestCase):
 
         self.lifecycle._pre_update_backup_actions.assert_not_called()
         self.lifecycle._pre_update_cleanup_actions.assert_not_called()
+
+    @mock.patch('k8sapp_openstack.utils.delete_helmrelease_for_chart_rename',
+                return_value=True)
+    @mock.patch('k8sapp_openstack.utils.get_helmrelease_chart_name',
+                return_value='cinder')
+    def test__delete_cinder_helmrelease_for_chart_rename_acts(
+            self, mock_chart, mock_delete):
+        """The HelmRelease is handled with the chart of the new version
+        """
+        app = mock.MagicMock()
+        app.name = 'stx-openstack'
+        app.version = '26.10-0'
+
+        self.lifecycle._delete_cinder_helmrelease_for_chart_rename(app)
+
+        mock_chart.assert_called_once_with(
+            'stx-openstack', '26.10-0',
+            app_constants.FLUXCD_HELMRELEASE_CINDER)
+        mock_delete.assert_called_once_with(
+            app_constants.FLUXCD_HELMRELEASE_CINDER, 'cinder')
+
+    @mock.patch('k8sapp_openstack.utils.delete_helmrelease_for_chart_rename')
+    @mock.patch('k8sapp_openstack.utils.get_helmrelease_chart_name',
+                return_value=None)
+    def test__delete_cinder_helmrelease_for_chart_rename_unreadable(
+            self, mock_chart, mock_delete):
+        """Nothing is done when the new chart name cannot be read
+        """
+        app = mock.MagicMock()
+        app.name = 'stx-openstack'
+        app.version = '26.10-0'
+
+        self.lifecycle._delete_cinder_helmrelease_for_chart_rename(app)
+
+        mock_delete.assert_not_called()
+
+    @mock.patch('k8sapp_openstack.utils.delete_helmrelease_for_chart_rename',
+                return_value=False)
+    @mock.patch('k8sapp_openstack.utils.get_helmrelease_chart_name',
+                return_value='cinder')
+    def test__delete_cinder_helmrelease_for_chart_rename_noop(
+            self, mock_chart, mock_delete):
+        """A no-op result from the helper is not an error
+        """
+        app = mock.MagicMock()
+
+        self.lifecycle._delete_cinder_helmrelease_for_chart_rename(app)
+
+        mock_delete.assert_called_once()
+
+    @mock.patch('k8sapp_openstack.utils.delete_helmrelease_for_chart_rename',
+                return_value=None)
+    @mock.patch('k8sapp_openstack.utils.get_helmrelease_chart_name',
+                return_value='cinder')
+    def test__delete_cinder_helmrelease_for_chart_rename_failure_raises(
+            self, mock_chart, mock_delete):
+        """A None result from the helper aborts the update
+        """
+        app = mock.MagicMock()
+        app.name = 'stx-openstack'
+        app.version = '26.10-0'
+
+        error = self.assertRaises(
+            exception.KubeAppApplyFailure,
+            self.lifecycle._delete_cinder_helmrelease_for_chart_rename, app)
+
+        self.assertIn('stx-openstack', str(error))
+        self.assertIn('26.10-0', str(error))
+
+    @mock.patch('k8sapp_openstack.utils.delete_helmrelease_for_chart_rename')
+    @mock.patch('k8sapp_openstack.utils.get_helmrelease_chart_name',
+                return_value='cinder')
+    def test__delete_cinder_helmrelease_for_chart_rename_no_raise_on_bool(
+            self, mock_chart, mock_delete):
+        """True and False results from the helper do not raise
+        """
+        app = mock.MagicMock()
+
+        for result in (True, False):
+            mock_delete.return_value = result
+            self.lifecycle._delete_cinder_helmrelease_for_chart_rename(app)
+
+        self.assertEqual(2, mock_delete.call_count)
+
+    @mock.patch('k8sapp_openstack.utils.get_app_version_list',
+                return_value=['25.03-0', '25.09-0'])
+    @mock.patch('k8sapp_openstack.utils.delete_helmrelease_for_chart_rename',
+                return_value=None)
+    @mock.patch('k8sapp_openstack.utils.get_helmrelease_chart_name',
+                return_value='cinder')
+    def test__pre_update_actions_propagates_helmrelease_failure(self, *_):
+        """A failed HelmRelease deletion makes _pre_update_actions raise
+        """
+        app = mock.MagicMock()
+        app.name = 'stx-openstack'
+        app.version = '26.10-0'
+        app.sync_imgfile = ("/opt/platform/fluxcd/<stx version>/stx-openstack/"
+                            "25.03-0/stx-openstack-images.yaml")
+        self.lifecycle._pre_update_backup_actions = mock.Mock()
+
+        self.assertRaises(
+            exception.KubeAppApplyFailure,
+            self.lifecycle._pre_update_actions, app)
 
     @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack'
                 '.get_snapshot_class_for_provisioner')

@@ -1474,11 +1474,62 @@ class OpenstackAppLifecycleOperator(base.AppLifecycleOperator):
             # Pre-update actions aren't required for apply operations
             return
         self._pre_update_backup_actions(app)
-        self._pre_update_cleanup_actions()
+        self._pre_update_cleanup_actions(app)
 
-    def _pre_update_cleanup_actions(self):
-        """Perform pre update cleanup actions."""
-        return
+    def _delete_cinder_helmrelease_for_chart_rename(self, app):
+        """Let Flux adopt the Cinder release when the chart name changes.
+
+        When an application update changes the chart name of the Cinder
+        HelmRelease, Flux uninstalls the existing Helm release before
+        installing the new one. That runs the pre-delete hooks of the
+        chart and recreates every resource, causing an outage. Deleting
+        the suspended HelmRelease here, right before the new manifest is
+        applied, makes Flux upgrade the existing release instead.
+
+        Nothing is done when the HelmRelease does not exist or already
+        uses the chart name of the new application version.
+
+        The helper logs Kubernetes API errors and reports them as None.
+        That is turned into KubeAppApplyFailure here, so the update
+        aborts and starts the recovery, which is safer than applying the
+        new manifest while the old HelmRelease is still present.
+
+        :param app: AppOperator.Application object
+
+        """
+        release = app_constants.FLUXCD_HELMRELEASE_CINDER
+        desired_chart = app_utils.get_helmrelease_chart_name(
+            app.name, app.version, release)
+        if not desired_chart:
+            LOG.warning("Cannot read the chart name of the %s HelmRelease "
+                        "for %s %s, skipping the chart rename handling",
+                        release, app.name, app.version)
+            return
+
+        LOG.info("Desired chart of the %s HelmRelease for %s %s is %s",
+                 release, app.name, app.version, desired_chart)
+        result = app_utils.delete_helmrelease_for_chart_rename(
+            release, desired_chart)
+        if result is None:
+            raise exception.KubeAppApplyFailure(
+                name=app.name,
+                version=app.version,
+                reason=(
+                    f"The {release} HelmRelease could not be deleted for "
+                    f"the chart rename, see the sysinv log."
+                )
+            )
+        elif result:
+            LOG.info("The %s HelmRelease was deleted, Flux will upgrade the "
+                     "existing release with chart %s",
+                     release, desired_chart)
+
+    def _pre_update_cleanup_actions(self, app):
+        """Perform pre update cleanup actions.
+
+        :param app: AppOperator.Application object
+        """
+        self._delete_cinder_helmrelease_for_chart_rename(app)
 
     def _pre_update_backup_actions(self, app):
         """Perform pre update backup actions.

@@ -2,7 +2,7 @@ BUILDER=loci
 LABEL=stx-keystone
 PROJECT=keystone
 PROJECT_REPO=https://opendev.org/openstack/keystone.git
-PROJECT_REF=b3512f0b7bf91989e0159f5a18391a81174e344c
+PROJECT_REF=d4b93da59278719927cf0b8d5b6d302d5920fffd
 PIP_PACKAGES="\
   ldap \
   ldappool \

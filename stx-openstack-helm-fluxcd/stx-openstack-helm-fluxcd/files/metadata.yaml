@@ -15,9 +15,9 @@ disabled_charts:
 
 upgrades:
   auto_update: false
-  from_version:
-    - ^26\.03.*
-    - ^25\.09.*
+  from_versions:
+    - ^26\.10.*
+    - ^27\.03.*
 
 supported_k8s_version:
   minimum: "1.35.2"

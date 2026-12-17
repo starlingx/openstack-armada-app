@@ -62,6 +62,109 @@ class GlanceGetOverrideTest(GlanceHelmTestCase,
         'k8sapp_openstack.helm.glance._get_value_from_application',
         return_value=["ceph"]
     )
+    @mock.patch('k8sapp_openstack.helm.glance.get_storage_backends_priority_list', return_value=['ceph'])
+    @mock.patch(
+        'k8sapp_openstack.helm.glance.get_available_volume_backends',
+        return_value={"ceph": "general",
+                      app_constants.NETAPP_ISCSI_BACKEND_NAME: "",
+                      app_constants.NETAPP_NFS_BACKEND_NAME: "",
+                      app_constants.NETAPP_FC_BACKEND_NAME: ""}
+    )
+    @mock.patch('k8sapp_openstack.utils.is_openstack_https_ready', return_value=False)
+    @mock.patch(
+        'k8sapp_openstack.utils.get_services_fqdn_pattern',
+        return_value=app_constants.SERVICES_FQDN_PATTERN
+    )
+    @mock.patch(
+        'k8sapp_openstack.helm.openstack.OpenstackBaseHelm._get_service_parameter',
+        return_value=mock.Mock(value='lab.test')
+    )
+    def test_glance_dashboard_endpoint_domain_http(self, *_):
+        overrides = self.operator.get_helm_chart_overrides(
+            app_constants.HELM_CHART_GLANCE,
+            cnamespace=common.HELM_NS_OPENSTACK)
+        self.assertEqual(
+            overrides['endpoints']['dashboard'],
+            {
+                'host_fqdn_override': {'public': {'host': 'horizon.lab.test'}},
+                'scheme': {'public': 'http'},
+                'port': {'web': {'public': 80}},
+            })
+
+    @mock.patch(
+        'k8sapp_openstack.helm.glance._get_value_from_application',
+        return_value=["ceph"]
+    )
+    @mock.patch(
+        'k8sapp_openstack.helm.glance.get_available_volume_backends',
+        return_value={"ceph": "general",
+                      app_constants.NETAPP_ISCSI_BACKEND_NAME: "",
+                      app_constants.NETAPP_NFS_BACKEND_NAME: "",
+                      app_constants.NETAPP_FC_BACKEND_NAME: ""}
+    )
+    @mock.patch('os.path.exists', return_value=True)
+    @mock.patch('six.moves.builtins.open', mock.mock_open(read_data="fake"))
+    @mock.patch('k8sapp_openstack.utils.is_openstack_https_ready', return_value=True)
+    @mock.patch(
+        'k8sapp_openstack.helm.openstack.OpenstackBaseHelm.get_ca_file',
+        return_value='/etc/ssl/private/openstack/ca-cert.pem'
+    )
+    @mock.patch('k8sapp_openstack.helm.glance.get_storage_backends_priority_list', return_value=['ceph'])
+    @mock.patch(
+        'k8sapp_openstack.utils.get_openstack_certificate_values',
+        return_value={
+            app_constants.OPENSTACK_CERT: 'fake',
+            app_constants.OPENSTACK_CERT_KEY: 'fake',
+            app_constants.OPENSTACK_CERT_CA: 'fake'
+        }
+    )
+    @mock.patch(
+        'k8sapp_openstack.utils.get_services_fqdn_pattern',
+        return_value=app_constants.SERVICES_FQDN_PATTERN
+    )
+    @mock.patch(
+        'k8sapp_openstack.helm.openstack.OpenstackBaseHelm._get_service_parameter',
+        return_value=mock.Mock(value='lab.test')
+    )
+    def test_glance_dashboard_endpoint_domain_https(self, *_):
+        overrides = self.operator.get_helm_chart_overrides(
+            app_constants.HELM_CHART_GLANCE,
+            cnamespace=common.HELM_NS_OPENSTACK)
+        self.assertEqual(
+            overrides['endpoints']['dashboard'],
+            {
+                'host_fqdn_override': {'public': {'host': 'horizon.lab.test'}},
+                'scheme': {'public': 'https'},
+                'port': {'web': {'public': 443}},
+            })
+
+    @mock.patch(
+        'k8sapp_openstack.helm.glance._get_value_from_application',
+        return_value=["ceph"]
+    )
+    @mock.patch('k8sapp_openstack.helm.glance.get_storage_backends_priority_list', return_value=['ceph'])
+    @mock.patch(
+        'k8sapp_openstack.helm.glance.get_available_volume_backends',
+        return_value={"ceph": "general",
+                      app_constants.NETAPP_ISCSI_BACKEND_NAME: "",
+                      app_constants.NETAPP_NFS_BACKEND_NAME: "",
+                      app_constants.NETAPP_FC_BACKEND_NAME: ""}
+    )
+    @mock.patch('k8sapp_openstack.utils.is_openstack_https_ready', return_value=False)
+    @mock.patch(
+        'k8sapp_openstack.helm.openstack.OpenstackBaseHelm._get_service_parameter',
+        return_value=None
+    )
+    def test_glance_dashboard_no_endpoint_domain(self, *_):
+        overrides = self.operator.get_helm_chart_overrides(
+            app_constants.HELM_CHART_GLANCE,
+            cnamespace=common.HELM_NS_OPENSTACK)
+        self.assertNotIn('dashboard', overrides['endpoints'])
+
+    @mock.patch(
+        'k8sapp_openstack.helm.glance._get_value_from_application',
+        return_value=["ceph"]
+    )
     @mock.patch(
         'k8sapp_openstack.helm.glance.get_available_volume_backends',
         return_value={"ceph": "general",

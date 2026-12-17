@@ -75,6 +75,9 @@ class MasakariHelm(openstack.OpenstackBaseHelm):
             'replicas': {
                 'masakari_api': self._num_provisioned_controllers(),
                 'masakari_engine': self._num_provisioned_controllers(),
+                # One per controller, so a monitor on the other controller
+                # reports the one that fails.
+                'masakari_host_monitor': self._num_provisioned_controllers(),
             }
         }
 

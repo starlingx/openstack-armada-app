@@ -1,0 +1,42 @@
+From 7e08d3d0c24bbba12032995a44a4827d9b4b9562 Mon Sep 17 00:00:00 2001
+From: Sridhar Kumar Ettkepalli <SridharKumar.Ettkepalli@windriver.com>
+Date: Thu, 17 Dec 2026 00:53:23 -0500
+Subject: [PATCH] Add pod anti-affinity to the Masakari host monitor
+
+The host monitor Deployment has no affinity, so its replicas can land
+on the same node. If that node fails, every monitor stops with it and
+the failure isn't reported. With the replicas on different nodes, the
+one on a node that is still up keeps monitoring.
+
+Use the helm-toolkit anti-affinity snippet the api and engine
+Deployments use, with the pod's own application and component labels.
+The type and topology key come from pod.affinity.anti as for the other
+components.
+
+The fix is proposed to openstack-helm [1]. This patch must be removed
+when the pinned openstack-helm revision includes it.
+
+[1] https://review.opendev.org/c/openstack/openstack-helm/+/1021141
+
+Change-Id: I4603c3d02b2817f9a42487548e795f34774e47de
+Signed-off-by: Sridhar Kumar Ettkepalli <SridharKumar.Ettkepalli@windriver.com>
+---
+ masakari/templates/deployment-host-monitor.yaml | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/masakari/templates/deployment-host-monitor.yaml b/masakari/templates/deployment-host-monitor.yaml
+index 156ea54d8..4231aa0a7 100644
+--- a/masakari/templates/deployment-host-monitor.yaml
++++ b/masakari/templates/deployment-host-monitor.yaml
+@@ -77,6 +77,8 @@ spec:
+ {{ tuple "masakari_host_monitor" . | include "helm-toolkit.snippets.custom_pod_annotations" | indent 8 }}
+     spec:
+       serviceAccountName: {{ $serviceAccountName }}
++      affinity:
++{{ tuple $envAll "masakari" $daemonset | include "helm-toolkit.snippets.kubernetes_pod_anti_affinity" | indent 8 }}
+       nodeSelector:
+         {{ .Values.labels.host_monitors.node_selector_key }}: {{ .Values.labels.host_monitors.node_selector_value }}
+ {{ if $envAll.Values.pod.tolerations.masakari.enabled }}
+-- 
+2.34.1
+

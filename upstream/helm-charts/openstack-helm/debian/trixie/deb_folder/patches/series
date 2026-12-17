@@ -79,3 +79,5 @@
 0079-Add-host-monitor-Node-read-RBAC-to-the-Masakari-chart.patch
 0080-Add-a-bootstrap-Job-to-the-Masakari-chart.patch
 0081-Refresh-DB-user-password-in-db-init-on-reapply.patch
+0082-Run-the-Masakari-host-monitor-as-a-Deployment.patch
+0083-Add-pod-anti-affinity-to-the-Masakari-host-monitor.patch

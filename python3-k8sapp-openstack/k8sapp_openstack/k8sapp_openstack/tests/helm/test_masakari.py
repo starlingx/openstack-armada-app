@@ -41,9 +41,13 @@ class MasakariGetOverrideTest(MasakariHelmTestCase,
             overrides['conf']['masakari']['DEFAULT']['masakari_api_listen'],
             '::')
 
-        # api and engine replicas track the provisioned controller count.
-        self.assertIn('masakari_api', overrides['pod']['replicas'])
-        self.assertIn('masakari_engine', overrides['pod']['replicas'])
+        # api, engine and host monitor replicas track the provisioned
+        # controller count.
+        replicas = overrides['pod']['replicas']
+        self.assertIn('masakari_api', replicas)
+        self.assertIn('masakari_engine', replicas)
+        self.assertEqual(replicas['masakari_api'],
+                         replicas['masakari_host_monitor'])
 
         # The endpoints must carry the auth blocks so the chart does not fall
         # back to its hardcoded defaults - oslo_db.auth.admin is what the

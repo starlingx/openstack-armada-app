@@ -1,0 +1,264 @@
+From c22b22c3620d583d7a79d4e36f05d86d3a879697 Mon Sep 17 00:00:00 2001
+From: Sridhar Kumar Ettkepalli <SridharKumar.Ettkepalli@windriver.com>
+Date: Thu, 17 Dec 2026 00:52:51 -0500
+Subject: [PATCH] Run the Masakari host monitor as a Deployment
+
+The host monitor is a DaemonSet with one pod on every compute host, on
+the host network. With the kubernetes driver every pod lists all Nodes
+from the Kubernetes API and reports any failed one, so N compute hosts
+mean N pods polling the API and N-1 duplicate reports per failure,
+which masakari-api refuses with 409. The DaemonSet came with the
+pacemaker driver, where each compute host runs its own monitor; the
+kubernetes driver reads the same central data from any node.
+
+Take the upstream change [1] that runs the host monitor as a Deployment
+on the openstack-control-plane nodes, with the kubernetes driver as the
+default, and its follow-up [2] that gives it a replica count and the
+Deployment upgrade policy:
+- kind Deployment, replicas from pod.replicas.masakari_host_monitor
+  (default 1), the Deployment upgrade snippet
+- nodeSelector from a new labels.host_monitors, default
+  openstack-control-plane=enabled
+- no host network, no hostPath mounts, no init containers; the monitor
+  starts with masakari-hostmonitor directly, as upstream does since it
+  inlined the start scripts. The host-specific config the init
+  container wrote is only used by the pacemaker driver.
+- allowPrivilegeEscalation false for the host monitor
+- conf.masakarimonitors.host.monitoring_driver kubernetes, and
+  kubernetes.monitoring_node_labels openstack-compute-node=enabled, so
+  the monitor still watches the compute hosts
+
+The template also takes the pod.tolerations.masakari block, as the api
+and engine do here (0075, upstream 1cca49c8), so the pods can run on
+tainted controllers. The Node-read RBAC of 0079 is kept as it is.
+
+Where this differs from upstream master:
+- the pod-tmp emptyDir volume and its /tmp mount are kept from the
+  DaemonSet; upstream dropped them. The root filesystem is writable,
+  so they change nothing.
+- the pod template still has the
+  kubernetes_mandatory_access_control_annotation snippet, naming the
+  container masakari-monitor, which doesn't match masakari-host-monitor,
+  so no profile is applied. Upstream later made that snippet render
+  nothing (62121c91), which the pinned chart predates.
+
+The host monitor is still off by default (manifests.host_monitor).
+
+Backport of upstream openstack-helm commits aa9a6bc7 [1] and
+44e9ccc8 [2]. This patch must be removed when the pinned openstack-helm
+revision includes them.
+
+[1] https://review.opendev.org/c/openstack/openstack-helm/+/1004800
+[2] https://review.opendev.org/c/openstack/openstack-helm/+/1011379
+
+Change-Id: Ie58894bf309ae345415da374f01b7769dc10a41b
+Signed-off-by: Sridhar Kumar Ettkepalli <SridharKumar.Ettkepalli@windriver.com>
+---
+ ...itor.yaml => deployment-host-monitor.yaml} | 79 +++----------------
+ masakari/values.yaml                          | 17 ++--
+ 2 files changed, 20 insertions(+), 76 deletions(-)
+ rename masakari/templates/{daemonset-host-monitor.yaml => deployment-host-monitor.yaml} (60%)
+
+diff --git a/masakari/templates/daemonset-host-monitor.yaml b/masakari/templates/deployment-host-monitor.yaml
+similarity index 60%
+rename from masakari/templates/daemonset-host-monitor.yaml
+rename to masakari/templates/deployment-host-monitor.yaml
+index 49e7b630b..156ea54d8 100644
+--- a/masakari/templates/daemonset-host-monitor.yaml
++++ b/masakari/templates/deployment-host-monitor.yaml
+@@ -16,8 +16,6 @@ limitations under the License.
+ {{- $envAll := . }}
+ {{- $daemonset := "masakari-host-monitor" }}
+ 
+-{{- $mounts_masakari_host_monitor := .Values.pod.mounts.masakari_host_monitor.masakari_host_monitor }}
+-{{- $mounts_masakari_host_monitor_init := .Values.pod.mounts.masakari_host_monitor.init_container }}
+ 
+ {{- $serviceAccountName := "masakari-host-monitor" }}
+ {{- tuple $envAll "masakari_host_monitor" $serviceAccountName | include "helm-toolkit.snippets.kubernetes_pod_rbac_serviceaccount" }}
+@@ -54,7 +52,7 @@ subjects:
+ ---
+ {{- end }}
+ apiVersion: apps/v1
+-kind: DaemonSet
++kind: Deployment
+ metadata:
+   name: masakari-host-monitor
+   annotations:
+@@ -62,10 +60,11 @@ metadata:
+   labels:
+ {{ tuple $envAll .Chart.Name $daemonset | include "helm-toolkit.snippets.kubernetes_metadata_labels" | indent 4 }}
+ spec:
++  replicas: {{ .Values.pod.replicas.masakari_host_monitor }}
+   selector:
+     matchLabels:
+ {{ tuple $envAll .Chart.Name $daemonset | include "helm-toolkit.snippets.kubernetes_metadata_labels" | indent 6 }}
+-{{ tuple $envAll $daemonset | include "helm-toolkit.snippets.kubernetes_upgrades_daemonset" | indent 2 }}
++{{ tuple $envAll | include "helm-toolkit.snippets.kubernetes_upgrades_deployment" | indent 2 }}
+   template:
+     metadata:
+       labels:
+@@ -77,62 +76,27 @@ spec:
+         configmap-etc-hash: {{ tuple "configmap-etc.yaml" . | include "helm-toolkit.utils.hash" }}
+ {{ tuple "masakari_host_monitor" . | include "helm-toolkit.snippets.custom_pod_annotations" | indent 8 }}
+     spec:
+-{{ dict "envAll" $envAll "application" "masakari-host-monitor" | include "helm-toolkit.snippets.kubernetes_pod_security_context" | indent 6 }}
+       serviceAccountName: {{ $serviceAccountName }}
+       nodeSelector:
+-        {{ .Values.labels.monitors.node_selector_key }}: {{ .Values.labels.monitors.node_selector_value }}
+-      initContainers:
+-{{ tuple $envAll "masakari_host_monitor" $mounts_masakari_host_monitor_init | include "helm-toolkit.snippets.kubernetes_entrypoint_init_container" | indent 8 }}
+-        - name: hostmonitor-init
+-{{ tuple $envAll "masakari_host_monitor" | include "helm-toolkit.snippets.image" | indent 10 }}
+-{{ tuple $envAll $envAll.Values.pod.resources.masakari_host_monitor | include "helm-toolkit.snippets.kubernetes_resources" | indent 10 }}
+-{{ dict "envAll" $envAll "application" "masakari" "container" "masakari_host_monitor" | include "helm-toolkit.snippets.kubernetes_container_security_context" | indent 10 }}
+-          command:
+-            - /tmp/masakari-monitors-init.sh
+-          env:
+-            - name: COMPUTE_NODE_NAME
+-              valueFrom:
+-                fieldRef:
+-                  fieldPath: spec.nodeName
+-          volumeMounts:
+-            - name: pod-tmp
+-              mountPath: /tmp
+-            - name: pod-shared
+-              mountPath: /tmp/pod-shared
+-            - name: masakari-bin
+-              mountPath: /tmp/masakari-monitors-init.sh
+-              subPath: masakari-monitors-init.sh
+-              readOnly: true
+-      hostNetwork: true
++        {{ .Values.labels.host_monitors.node_selector_key }}: {{ .Values.labels.host_monitors.node_selector_value }}
++{{ if $envAll.Values.pod.tolerations.masakari.enabled }}
++{{ tuple $envAll "masakari" | include "helm-toolkit.snippets.kubernetes_tolerations" | indent 6 }}
++{{ end }}
++      hostNetwork: false
+       containers:
+         - name: masakari-host-monitor
+ {{ tuple $envAll "masakari_host_monitor" | include "helm-toolkit.snippets.image" | indent 10 }}
+ {{ tuple $envAll $envAll.Values.pod.resources.masakari_host_monitor | include "helm-toolkit.snippets.kubernetes_resources" | indent 10 }}
+ {{ dict "envAll" $envAll "application" "masakari" "container" "masakari_host_monitor" | include "helm-toolkit.snippets.kubernetes_container_security_context" | indent 10 }}
+           command:
+-            - /tmp/masakari-host-monitor.sh
+-            - start
+-          env:
+-            - name: COMPUTE_NODE_NAME
+-              valueFrom:
+-                fieldRef:
+-                  fieldPath: spec.nodeName
+-          lifecycle:
+-            preStop:
+-              exec:
+-                command:
+-                  - /tmp/masakari-host-monitor.sh
+-                  - stop
++            - masakari-hostmonitor
++            - --config-file
++            - /etc/masakari/masakarimonitors.conf
+           volumeMounts:
+             - name: pod-tmp
+               mountPath: /tmp
+             - name: oslo-lock-path
+               mountPath: {{ .Values.conf.masakari.oslo_concurrency.lock_path }}
+-            - name: pod-shared
+-              mountPath: /tmp/pod-shared
+-            - name: masakari-bin
+-              mountPath: /tmp/masakari-host-monitor.sh
+-              subPath: masakari-host-monitor.sh
+             - name: masakari-etc
+               mountPath: /etc/masakari/masakarimonitors.conf
+               subPath: masakarimonitors.conf
+@@ -141,34 +105,13 @@ spec:
+               subPath: masakari_sudoers
+             - name: masakarietc
+               mountPath: /etc/masakari
+-            - name: varrun
+-              mountPath: /var/run
+-            - name: run
+-              mountPath: /run
+-            - name: shm
+-              mountPath: /dev/shm
+       volumes:
+         - name: pod-tmp
+           emptyDir: {}
+         - name: oslo-lock-path
+           emptyDir: {}
+-        - name: pod-shared
+-          emptyDir: {}
+         - name: masakarietc
+           emptyDir: {}
+-        - name: shm
+-          hostPath:
+-            path: /dev/shm
+-        - name: varrun
+-          hostPath:
+-            path: /var/run
+-        - name: run
+-          hostPath:
+-            path: /run
+-        - name: masakari-bin
+-          configMap:
+-            name: masakari-bin
+-            defaultMode: 0555
+         - name: masakari-etc
+           secret:
+             secretName: masakari-etc
+diff --git a/masakari/values.yaml b/masakari/values.yaml
+index 616605e26..2f0f3949c 100644
+--- a/masakari/values.yaml
++++ b/masakari/values.yaml
+@@ -45,6 +45,9 @@ labels:
+   monitors:
+     node_selector_key: openstack-compute-node
+     node_selector_value: enabled
++  host_monitors:
++    node_selector_key: openstack-control-plane
++    node_selector_value: enabled
+   test:
+     node_selector_key: openstack-control-plane
+     node_selector_value: enabled
+@@ -360,7 +363,7 @@ pod:
+           runAsUser: 42424
+         masakari_host_monitor:
+           readOnlyRootFilesystem: false
+-          allowPrivilegeEscalation: true
++          allowPrivilegeEscalation: false
+           runAsUser: 42424
+         masakari_process_monitir:
+           readOnlyRootFilesystem: false
+@@ -423,6 +426,7 @@ pod:
+   replicas:
+     masakari_api: 1
+     masakari_engine: 1
++    masakari_host_monitor: 1
+   lifecycle:
+     upgrades:
+       deployments:
+@@ -668,12 +672,9 @@ conf:
+       guest_monitor_interval: 10
+       guest_monitor_timeout: 5
+     host:
+-      monitoring_driver: default
+-      monitoring_interval: 120
+-      monitoring_samples: 1
+-      disable_ipmi_checks: true
+-      corosync_multicast_ports: 5405
+-      pacemaker_node_type: remote
++      monitoring_driver: kubernetes
++    kubernetes:
++      monitoring_node_labels: 'openstack-compute-node=enabled'
+   masakari_sudoers: |
+     Defaults secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin:/var/lib/openstack/bin"
+     masakari-monitors ALL=(ALL:ALL) NOPASSWD: /var/lib/openstack/bin/privsep-helper
+@@ -714,7 +715,7 @@ manifests:
+   service_ingress_api: true
+   secret_ingress_tls: true
+   pdb_api: true
+-  # Host Monitors in containers needs pacemaker remote.
++  # Host Monitors default driver is kubernetes
+   host_monitor: false
+   instance_monitor: false
+   process_monitor: false
+-- 
+2.34.1
+

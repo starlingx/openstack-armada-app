@@ -43,6 +43,11 @@ labels:
   monitors:
     node_selector_key: openstack-compute-node
     node_selector_value: enabled
+  # The host monitor reads the Node state from the Kubernetes API, so it
+  # runs on the controllers rather than on every compute host.
+  host_monitors:
+    node_selector_key: openstack-control-plane
+    node_selector_value: enabled
 
   test:
     node_selector_key: openstack-control-plane
@@ -360,7 +365,7 @@ pod:
           runAsUser: 42424
         masakari_host_monitor:
           readOnlyRootFilesystem: false
-          allowPrivilegeEscalation: true
+          allowPrivilegeEscalation: false
           runAsUser: 42424
         masakari_process_monitor:
           readOnlyRootFilesystem: false
@@ -421,6 +426,7 @@ pod:
   replicas:
     masakari_api: 1
     masakari_engine: 1
+    masakari_host_monitor: 1
   lifecycle:
     upgrades:
       deployments:
@@ -462,11 +468,6 @@ pod:
     masakari_instance_monitor:
       init_container:
       masakari_instance_monitor:
-        volumeMounts:
-        volumes:
-    masakari_host_monitor:
-      init_container:
-      masakari_host_monitor:
         volumeMounts:
         volumes:
     masakari_process_monitor:
@@ -688,17 +689,17 @@ conf:
       guest_monitor_interval: 10
       guest_monitor_timeout: 5
     host:
-      monitoring_driver: default
+      monitoring_driver: kubernetes
       monitoring_interval: 120
       monitoring_samples: 1
       # A host that isn't delivered stays pending and is sent again on the
       # next poll, so one send shouldn't retry for long while the poll loop
       # waits (the upstream default is 12 retries, 10 s apart).
       api_retry_max: 1
-      disable_ipmi_checks: true
-      corosync_multicast_ports: 5405
-      pacemaker_node_type: remote
     kubernetes:
+      # The host monitor runs on the controllers and watches the compute
+      # hosts.
+      monitoring_node_labels: openstack-compute-node=enabled
       # Clear the maintenance flag Masakari leaves on a host it recovered,
       # so the host's next failure is not rejected with 409.
       restore_recovered_hosts: true
@@ -744,7 +745,6 @@ manifests:
   service_ingress_api: true
   secret_ingress_tls: true
   pdb_api: true
-  # Host Monitors in containers needs pacemaker remote.
   host_monitor: false
   instance_monitor: false
   process_monitor: false

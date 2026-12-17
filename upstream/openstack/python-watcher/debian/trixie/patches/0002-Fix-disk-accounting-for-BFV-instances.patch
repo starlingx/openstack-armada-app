@@ -1,0 +1,431 @@
+From 4f50a14eaabfe4085c88d23b65f08a1c810e49dd Mon Sep 17 00:00:00 2001
+From: Alfredo Moralejo <amoralej@redhat.com>
+Date: Mon, 27 Apr 2026 14:54:50 +0200
+Subject: [PATCH] Fix disk accounting for BFV instances
+
+Boot-from-volume instances store their root disk on Cinder storage,
+not on the local compute node. However, Watcher unconditionally used
+the flavor's root disk value as local disk consumption for all
+instances, causing the model to overestimate local disk usage and
+migration strategies to reject valid destination hosts.
+
+Set the root disk component to 0 for boot-from-volume instances by
+checking whether the instance has an associated image. Also include
+ephemeral and swap disk in the calculation, as both are always
+created locally even for boot-from-volume instances if the flavor
+set them > 0.
+
+Implements: blueprint improve-instances-disk-usage-model
+Signed-off-by: Alfredo Moralejo <amoralej@redhat.com>
+(cherry picked from commit 5461b3611d211286d856282a44ae727e88242259)
+
+[Cherry-picked to stx-watcher@16.0.2]
+This change is on master (first released in 17.0.0)
+but was not backported to stable/2026.1, so it is carried here on top
+of 16.0.2. It can be dropped when the package moves to a release that
+contains it (17.0.0 or later). The release note and the CI job
+definition of the original change are not included. Hunks were
+adapted to 16.0.2 context: the trailing comma after the
+pinned_availability_zone argument in Server.from_openstacksdk and the
+placement of the comment in the Instance element.
+Signed-off-by: Vinicius Lobo <Vinicius.RochaLobo@windriver.com>
+---
+ watcher/common/nova_helper.py                 | 20 ++++-
+ .../decision_engine/model/collector/nova.py   | 10 ++-
+ .../decision_engine/model/element/instance.py |  3 +
+ .../model/notification/nova.py                | 14 ++-
+ watcher/tests/unit/common/test_nova_helper.py | 30 ++++++-
+ watcher/tests/unit/common/utils.py            |  3 +
+ .../decision_engine/cluster/test_nova_cdmc.py | 86 +++++++++++++++++++
+ .../notification/data/instance-update.json    |  3 +-
+ .../notification/test_nova_notifications.py   | 71 +++++++++++++++
+ 9 files changed, 234 insertions(+), 6 deletions(-)
+
+diff --git a/watcher/common/nova_helper.py b/watcher/common/nova_helper.py
+index bbe6bf0..d2eddfe 100644
+--- a/watcher/common/nova_helper.py
++++ b/watcher/common/nova_helper.py
+@@ -115,6 +115,16 @@ class Server:
+     metadata: dict
+     availability_zone: str | None
+     pinned_availability_zone: str | None
++    image: str | None
++
++    @property
++    def is_boot_from_volume(self) -> bool:
++        """Check if server is boot from volume.
++
++        :returns: True when the server boots from volume (image is None).
++                  False when booting from a local disk.
++        """
++        return self.image is None
+ 
+     def __post_init__(self):
+         """Validate UUID after initialization."""
+@@ -131,6 +141,13 @@ class Server:
+         :returns: Server dataclass instance
+         :raises: InvalidUUID if server ID is not a valid UUID
+         """
++
++        # When a server is boot from volume and nova api returns
++        # image = "", openstacksdk returns image=None. In any other
++        # case it returns {'id': <image id>}. We add a guard for the
++        # case where it returns {'id': None}.
++        image_data = nova_server.image.id if nova_server.image else None
++
+         return cls(
+             uuid=nova_server.id,
+             name=nova_server.name,
+@@ -145,7 +162,8 @@ class Server:
+             locked=nova_server.is_locked,
+             metadata=nova_server.metadata,
+             availability_zone=nova_server.availability_zone,
+-            pinned_availability_zone=nova_server.pinned_availability_zone
++            pinned_availability_zone=nova_server.pinned_availability_zone,
++            image=image_data,
+         )
+ 
+ 
+diff --git a/watcher/decision_engine/model/collector/nova.py b/watcher/decision_engine/model/collector/nova.py
+index c465d11..b66dfd1 100644
+--- a/watcher/decision_engine/model/collector/nova.py
++++ b/watcher/decision_engine/model/collector/nova.py
+@@ -12,6 +12,8 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
++import math
++
+ import os_resource_classes as orc
+ from oslo_config import cfg
+ from oslo_log import log
+@@ -490,11 +492,17 @@ class NovaModelBuilder(base.BaseModelBuilder):
+         :return: An instance node for the graph.
+         """
+         flavor = instance.flavor
++        root_disk = 0 if instance.is_boot_from_volume else flavor["disk"]
++        # swap is in MB; math.ceil(x / 1024) is ceiling division to GB to
++        # always round up.
++        local_disk = (
++            root_disk + flavor["ephemeral"] + math.ceil(flavor["swap"] / 1024)
++        )
+         instance_attributes = {
+             "uuid": instance.uuid,
+             "name": instance.name,
+             "memory": flavor["ram"],
+-            "disk": flavor["disk"],
++            "disk": local_disk,
+             "vcpus": flavor["vcpus"],
+             "state": instance.vm_state,
+             "metadata": instance.metadata,
+diff --git a/watcher/decision_engine/model/element/instance.py b/watcher/decision_engine/model/element/instance.py
+index 45d3f5e..6cf7412 100644
+--- a/watcher/decision_engine/model/element/instance.py
++++ b/watcher/decision_engine/model/element/instance.py
+@@ -48,6 +48,9 @@ class Instance(compute_resource.ComputeResource):
+         "name": wfields.StringField(),
+         "state": wfields.StringField(default=InstanceState.ACTIVE.value),
+         "memory": wfields.NonNegativeIntegerField(),
++        # disk is the size of storage resource assigned to the Instance in the
++        # compute node in GB. That includes root disk (for image-backed only),
++        # ephemeral, and swap.
+         "disk": wfields.NonNegativeIntegerField(),
+         "vcpus": wfields.NonNegativeIntegerField(),
+         "metadata": wfields.JsonField(),
+diff --git a/watcher/decision_engine/model/notification/nova.py b/watcher/decision_engine/model/notification/nova.py
+index eaffe51..731d7cc 100644
+--- a/watcher/decision_engine/model/notification/nova.py
++++ b/watcher/decision_engine/model/notification/nova.py
+@@ -15,6 +15,8 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
++import math
++
+ import microversion_parse
+ import os_resource_classes as orc
+ from oslo_log import log
+@@ -81,7 +83,17 @@ class NovaNotification(base.NotificationEndpoint):
+ 
+         memory_mb = instance_flavor_data['memory_mb']
+         num_cores = instance_flavor_data['vcpus']
+-        disk_gb = instance_flavor_data['root_gb']
++        # Boot-from-volume instances don't consume local compute disk.
++        disk_gb = (
++            instance_flavor_data['root_gb']
++            if instance_data.get('image_uuid')
++            else 0
++        )
++        # Ephemeral and swap are always local, even for boot-from-volume.
++        disk_gb += instance_flavor_data.get('ephemeral_gb', 0)
++        # swap is in MB; math.ceil(x / 1024) is ceiling division to GB to
++        # always round up.
++        disk_gb += math.ceil(instance_flavor_data.get('swap', 0) / 1024)
+         instance_metadata = data['nova_object.data']['metadata']
+ 
+         instance.update({
+diff --git a/watcher/tests/unit/common/test_nova_helper.py b/watcher/tests/unit/common/test_nova_helper.py
+index bbdba4f..2210f67 100644
+--- a/watcher/tests/unit/common/test_nova_helper.py
++++ b/watcher/tests/unit/common/test_nova_helper.py
+@@ -1590,7 +1590,8 @@ class TestServerWrapper(test_utils.NovaResourcesMixin, base.TestCase):
+             locked=False,
+             metadata={},
+             availability_zone='nova',
+-            pinned_availability_zone=None
++            pinned_availability_zone=None,
++            image={'id': '155d900f-4e14-4e4c-a73d-069cbf4541e6'},
+         )
+         self.assertEqual(valid_uuid, server.uuid)
+ 
+@@ -1612,7 +1613,8 @@ class TestServerWrapper(test_utils.NovaResourcesMixin, base.TestCase):
+             locked=False,
+             metadata={},
+             availability_zone='nova',
+-            pinned_availability_zone=None
++            pinned_availability_zone=None,
++            image={'id': '155d900f-4e14-4e4c-a73d-069cbf4541e6'},
+         )
+ 
+     def test_server_from_openstacksdk_basic_properties(self):
+@@ -1673,6 +1675,30 @@ class TestServerWrapper(test_utils.NovaResourcesMixin, base.TestCase):
+         self.assertEqual('flavor-123', wrapped.flavor.id)
+         self.assertEqual('m1.small', wrapped.flavor.name)
+ 
++    def test_server_image_backed(self):
++        sdk_server = self.create_openstacksdk_server(image={'id': 'abc123'})
++        wrapped = nova_helper.Server.from_openstacksdk(sdk_server)
++        self.assertEqual('abc123', wrapped.image)
++        self.assertFalse(wrapped.is_boot_from_volume)
++
++    def test_server_boot_from_volume_none_image(self):
++        sdk_server = self.create_openstacksdk_server(image=None)
++        wrapped = nova_helper.Server.from_openstacksdk(sdk_server)
++        self.assertIsNone(wrapped.image)
++        self.assertTrue(wrapped.is_boot_from_volume)
++
++    def test_server_boot_from_volume_empty_string_image(self):
++        sdk_server = self.create_openstacksdk_server(image='')
++        wrapped = nova_helper.Server.from_openstacksdk(sdk_server)
++        self.assertIsNone(wrapped.image)
++        self.assertTrue(wrapped.is_boot_from_volume)
++
++    def test_server_boot_from_volume_empty_dict_image(self):
++        sdk_server = self.create_openstacksdk_server(image={})
++        wrapped = nova_helper.Server.from_openstacksdk(sdk_server)
++        self.assertIsNone(wrapped.image)
++        self.assertTrue(wrapped.is_boot_from_volume)
++
+ 
+ class TestHypervisorWrapper(test_utils.NovaResourcesMixin, base.TestCase):
+     """Test suite for the Hypervisor dataclass."""
+diff --git a/watcher/tests/unit/common/utils.py b/watcher/tests/unit/common/utils.py
+index e046772..5428648 100644
+--- a/watcher/tests/unit/common/utils.py
++++ b/watcher/tests/unit/common/utils.py
+@@ -46,6 +46,9 @@ class NovaResourcesMixin:
+             'availability_zone': kwargs.pop('availability_zone', None),
+             'pinned_availability_zone': kwargs.pop(
+                 'pinned_availability_zone', None),
++            'image': kwargs.pop(
++                'image', {'id': '155d900f-4e14-4e4c-a73d-069cbf4541e6'}
++            ),
+         }
+         server_info.update(kwargs)
+         return server.Server(**server_info)
+diff --git a/watcher/tests/unit/decision_engine/cluster/test_nova_cdmc.py b/watcher/tests/unit/decision_engine/cluster/test_nova_cdmc.py
+index 425055a..b528dc8 100644
+--- a/watcher/tests/unit/decision_engine/cluster/test_nova_cdmc.py
++++ b/watcher/tests/unit/decision_engine/cluster/test_nova_cdmc.py
+@@ -307,6 +307,92 @@ class TestNovaModelBuilder(test_utils.NovaResourcesMixin, base.TestCase):
+             self.assertEqual('', fake_instance.pinned_az)
+             self.assertEqual({}, fake_instance.flavor_extra_specs)
+ 
++    def test_build_instance_node_boot_from_volume(self):
++        model_builder = nova.NovaModelBuilder(osc=mock.MagicMock())
++        model_builder.model = mock.MagicMock()
++        model_builder.model.extended_attributes_enabled = False
++
++        server_info = {
++            'id': 'ef500f7e-dac8-470f-960c-169486fce711',
++            'project_id': 'ff560f7e-dbc8-771f-960c-164482fce21b',
++            'vm_state': 'active',
++            'name': 'bfv-instance',
++            'flavor': {
++                'id': 'tiny',
++                'ram': 2048,
++                'disk': 20,
++                'vcpus': 2,
++                'extra_specs': {},
++            },
++            'image': None,
++        }
++        inst = self.create_openstacksdk_server(**server_info)
++        fake_instance = model_builder._build_instance_node(
++            nova_helper.Server.from_openstacksdk(inst)
++        )
++
++        self.assertEqual(0, fake_instance.disk)
++        self.assertEqual(2048, fake_instance.memory)
++        self.assertEqual(2, fake_instance.vcpus)
++
++    def test_build_instance_node_boot_from_volume_with_ephemeral(self):
++        model_builder = nova.NovaModelBuilder(osc=mock.MagicMock())
++        model_builder.model = mock.MagicMock()
++        model_builder.model.extended_attributes_enabled = False
++
++        server_info = {
++            'id': 'ef500f7e-dac8-470f-960c-169486fce711',
++            'project_id': 'ff560f7e-dbc8-771f-960c-164482fce21b',
++            'vm_state': 'active',
++            'name': 'bfv-instance-eph',
++            'flavor': {
++                'id': 'eph',
++                'ram': 2048,
++                'disk': 20,
++                'vcpus': 2,
++                'ephemeral': 10,
++                'swap': 512,
++                'extra_specs': {},
++            },
++            'image': None,
++        }
++        inst = self.create_openstacksdk_server(**server_info)
++        fake_instance = model_builder._build_instance_node(
++            nova_helper.Server.from_openstacksdk(inst)
++        )
++
++        # root=0 (BFV) + ephemeral=10 + ceil(512MB/1024)=1 => 11
++        self.assertEqual(11, fake_instance.disk)
++
++    def test_build_instance_node_image_backed(self):
++        model_builder = nova.NovaModelBuilder(osc=mock.MagicMock())
++        model_builder.model = mock.MagicMock()
++        model_builder.model.extended_attributes_enabled = False
++
++        server_info = {
++            'id': 'ef500f7e-dac8-470f-960c-169486fce722',
++            'project_id': 'ff560f7e-dbc8-771f-960c-164482fce21b',
++            'vm_state': 'active',
++            'name': 'image-instance',
++            'flavor': {
++                'id': 'tiny',
++                'ram': 2048,
++                'disk': 20,
++                'vcpus': 2,
++                'ephemeral': 5,
++                'swap': 2048,
++                'extra_specs': {},
++            },
++            'image': {'id': '155d900f-4e14-4e4c-a73d-069cbf4541e6'},
++        }
++        inst = self.create_openstacksdk_server(**server_info)
++        fake_instance = model_builder._build_instance_node(
++            nova_helper.Server.from_openstacksdk(inst)
++        )
++
++        # root=20 + ephemeral=5 + ceil(2048MB/1024)=2 => 27
++        self.assertEqual(27, fake_instance.disk)
++
+     def test_check_model(self):
+         """Initialize collector ModelBuilder and test check model"""
+ 
+diff --git a/watcher/tests/unit/decision_engine/model/notification/data/instance-update.json b/watcher/tests/unit/decision_engine/model/notification/data/instance-update.json
+index 01d60ce..e0bd69e 100644
+--- a/watcher/tests/unit/decision_engine/model/notification/data/instance-update.json
++++ b/watcher/tests/unit/decision_engine/model/notification/data/instance-update.json
+@@ -50,7 +50,8 @@
+                     "root_gb": 1,
+                     "vcpus": 1,
+                     "ephemeral_gb": 0,
+-                    "memory_mb": 512
++                    "memory_mb": 512,
++                    "swap": 0
+                 },
+                 "nova_object.version": "1.0",
+                 "nova_object.namespace": "nova"
+diff --git a/watcher/tests/unit/decision_engine/model/notification/test_nova_notifications.py b/watcher/tests/unit/decision_engine/model/notification/test_nova_notifications.py
+index d639b23..b235ab5 100644
+--- a/watcher/tests/unit/decision_engine/model/notification/test_nova_notifications.py
++++ b/watcher/tests/unit/decision_engine/model/notification/test_nova_notifications.py
+@@ -277,6 +277,77 @@ class TestNovaNotifications(NotificationTestCase):
+ 
+         self.assertEqual(element.InstanceState.PAUSED.value, instance0.state)
+ 
++    def test_nova_instance_update_boot_from_volume(self):
++        compute_model = self.fake_cdmc.generate_scenario_3_with_2_nodes()
++        self.fake_cdmc.cluster_data_model = compute_model
++        handler = novanotification.VersionedNotification(self.fake_cdmc)
++
++        instance0_uuid = '73b09e16-35b7-4922-804e-e8f5d9b740fc'
++        instance0 = compute_model.get_instance_by_uuid(instance0_uuid)
++
++        message = self.load_message('instance-update.json')
++        message['payload']['nova_object.data']['image_uuid'] = None
++
++        handler.info(
++            ctxt=self.context,
++            publisher_id=message['publisher_id'],
++            event_type=message['event_type'],
++            payload=message['payload'],
++            metadata=self.FAKE_METADATA,
++        )
++
++        self.assertEqual(0, instance0.disk)
++
++    def test_nova_instance_update_bfv_with_ephemeral(self):
++        compute_model = self.fake_cdmc.generate_scenario_3_with_2_nodes()
++        self.fake_cdmc.cluster_data_model = compute_model
++        handler = novanotification.VersionedNotification(self.fake_cdmc)
++
++        instance0_uuid = '73b09e16-35b7-4922-804e-e8f5d9b740fc'
++        instance0 = compute_model.get_instance_by_uuid(instance0_uuid)
++
++        message = self.load_message('instance-update.json')
++        message['payload']['nova_object.data']['image_uuid'] = None
++        flavor = message['payload']['nova_object.data']['flavor']
++        flavor['nova_object.data']['ephemeral_gb'] = 10
++        flavor['nova_object.data']['swap'] = 512
++
++        handler.info(
++            ctxt=self.context,
++            publisher_id=message['publisher_id'],
++            event_type=message['event_type'],
++            payload=message['payload'],
++            metadata=self.FAKE_METADATA,
++        )
++
++        # root=0 (BFV) + ephemeral=10 + ceil(512MB/1024)=1 => 11
++        self.assertEqual(11, instance0.disk)
++
++    def test_nova_instance_update_bfv_with_swap_above_1g(self):
++        compute_model = self.fake_cdmc.generate_scenario_3_with_2_nodes()
++        self.fake_cdmc.cluster_data_model = compute_model
++        handler = novanotification.VersionedNotification(self.fake_cdmc)
++
++        instance0_uuid = '73b09e16-35b7-4922-804e-e8f5d9b740fc'
++        instance0 = compute_model.get_instance_by_uuid(instance0_uuid)
++
++        message = self.load_message('instance-update.json')
++        message['payload']['nova_object.data']['image_uuid'] = None
++        flavor = message['payload']['nova_object.data']['flavor']
++        flavor['nova_object.data']['ephemeral_gb'] = 10
++        flavor['nova_object.data']['swap'] = 2048
++
++        handler.info(
++            ctxt=self.context,
++            publisher_id=message['publisher_id'],
++            event_type=message['event_type'],
++            payload=message['payload'],
++            metadata=self.FAKE_METADATA,
++        )
++
++        # root=0 (BFV) + ephemeral=10 + ceil(2048MB/1024)=2 => 12
++        self.assertEqual(12, instance0.disk)
++
+     def test_nova_instance_state_building(self):
+         compute_model = self.fake_cdmc.generate_scenario_3_with_2_nodes()
+         self.fake_cdmc.cluster_data_model = compute_model
+-- 
+2.43.0
+

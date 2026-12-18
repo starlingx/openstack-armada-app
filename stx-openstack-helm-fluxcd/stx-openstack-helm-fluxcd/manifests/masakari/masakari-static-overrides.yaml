@@ -682,14 +682,20 @@ conf:
       api_paste_config: /etc/masakari/api-paste.ini
     # Recover every instance on a segment host, not only HA-tagged ones:
     # evacuate_all_instances on a host failure and process_all_instances on
-    # an instance failure. Masakari does not read any per-instance opt-in
-    # flag with these set. The split of which failures Masakari owns versus
-    # NFV-VIM is enforced at the detection source (the host-monitor gate,
-    # Story 2011913), not here.
+    # an instance failure, so no HA_Enabled metadata is needed. An instance
+    # failure still honours the auto recovery opt-out below. Which host
+    # failures Masakari owns versus NFV-VIM is decided at the detection
+    # source (the host-monitor gate, Story 2011913), not here.
     host_failure:
+      # TODO(Story 2011913): honour the auto recovery opt-out and the local
+      # disk size limit on evacuation before the host monitor is turned on.
       evacuate_all_instances: true
     instance_failure:
       process_all_instances: true
+      # Leave an instance whose flavor or image sets auto recovery off
+      # stopped, as NFV-VIM does.
+      recovery_flavor_extra_spec: "sw:wrs:auto_recovery"
+      recovery_image_property: sw_wrs_auto_recovery
   masakarimonitors:
     DEFAULT:
       debug: false

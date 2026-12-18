@@ -1,0 +1,494 @@
+From 516c1f9f33cae6c618d8fa5971bdbbcfd7eac484 Mon Sep 17 00:00:00 2001
+From: Sridhar Kumar Ettkepalli <SridharKumar.Ettkepalli@windriver.com>
+Date: Thu, 10 Dec 2026 03:14:12 -0500
+Subject: [PATCH] End the host failure wait once nova shows the service down
+
+After a host failure masakari-engine disables nova-compute on the host
+and then sleeps wait_period_after_service_update (180 s by default)
+before it evacuates, so that nova sees the host as down. That sleep is
+most of the time from notification to evacuation. Lowering the wait
+alone doesn't help: nova refuses to evacuate from a host whose service
+it still sees as up, which lasts until service_down_time (60 s by
+default) after the host's last report, and a wait shorter than that
+makes every evacuation fail.
+
+Add [host_failure] end_wait_when_service_down. When set, the disable
+step checks the host's nova-compute state every verify_interval seconds
+(1 s by default, the interval masakari already uses to confirm an
+evacuation) during the wait and starts the evacuation as soon as nova
+shows it down, for example because the platform forced the host down or
+the host missed its reports for service_down_time. If it is still up at
+the end of the wait, recovery goes on as before, so nova still refuses
+to evacuate a host that is up. If the state can't be read, including an
+error masakari doesn't translate or no nova-compute service for the
+host, the step logs a warning and sleeps the rest of the wait. The wait
+ends at a fixed deadline, so slow checks don't make it longer than
+before. Off by default, which leaves upstream behaviour unchanged.
+
+The wait only ends early for a notification handled soon after it
+was generated, at most [host_failure] end_wait_max_notification_age
+seconds (180 by default). A send whose calls to the API time out and
+are retried can take about 130 s and keeps its generated time, and a
+failed host takes several minutes to boot and start nova-compute again,
+so 180 s sits between the two. A late one, a retry or one that was held up,
+gets the full wait: its host may be back with a nova-compute that has
+started its instances again but not reported yet, so nova still shows
+the service down and would accept the evacuation. The full wait gives
+it time to report, and nova then refuses.
+
+Masakari never sets forced_down itself.
+
+On StarlingX, NFV-VIM forces a failed host down in nova when
+maintenance reports it failed or offline, so the wait usually ends at
+the first check.
+
+Proposed upstream as https://review.opendev.org/c/openstack/masakari/+/1020485
+This patch must be removed when the masakari version packaged here
+includes it.
+
+Story: 2011913
+Task: 56875
+
+Signed-off-by: Sridhar Kumar Ettkepalli <SridharKumar.Ettkepalli@windriver.com>
+---
+ masakari/compute/nova.py                      |  10 +
+ masakari/conf/engine_driver.py                |  25 ++
+ .../engine/drivers/taskflow/host_failure.py   |  79 ++++++-
+ masakari/tests/unit/compute/test_nova.py      |  23 ++
+ .../taskflow/test_host_failure_flow.py        | 218 ++++++++++++++++++
+ 5 files changed, 348 insertions(+), 7 deletions(-)
+
+diff --git a/masakari/compute/nova.py b/masakari/compute/nova.py
+index b704c83..b9c0b86 100644
+--- a/masakari/compute/nova.py
++++ b/masakari/compute/nova.py
+@@ -169,6 +169,16 @@ class API(object):
+             LOG.info('Enable nova-compute on %s', host_name)
+             nova.services.enable(service.id)
+ 
++    @translate_nova_exception
++    def is_service_down(self, context, host_name):
++        """Return True if nova shows the host's nova-compute as down."""
++        nova = novaclient(context)
++        services = nova.services.list(host=host_name, binary='nova-compute')
++        if not services:
++            raise exception.MasakariException(
++                "No nova-compute service found on host %s" % host_name)
++        return services[0].state == 'down'
++
+     @translate_nova_exception
+     def is_service_disabled(self, context, host_name, binary):
+         """Check whether service is enabled or disabled on given host."""
+diff --git a/masakari/conf/engine_driver.py b/masakari/conf/engine_driver.py
+index 5e77b14..87f126c 100644
+--- a/masakari/conf/engine_driver.py
++++ b/masakari/conf/engine_driver.py
+@@ -89,6 +89,31 @@ will not be added to the aggregate group of failed compute host."""),
+                default="Masakari detected host failed.",
+                help="Compute disable reason in case Masakari detects host "
+                     "failure."),
++    cfg.BoolOpt("end_wait_when_service_down",
++                default=False,
++                help="""
++Operators can decide whether the wait after the compute service of a failed
++host is disabled ends as soon as nova shows the service as down. When set to
++True, nova is checked every ``verify_interval`` seconds during
++``wait_period_after_service_update`` and evacuation starts once the service is
++down, for example because the host was forced down or missed its reports for
++``service_down_time``. If it is still up at the end, recovery goes on as
++before. When set to False, the default, the full wait is slept.
++    """),
++
++    cfg.IntOpt("end_wait_max_notification_age",
++               default=180,
++               min=0,
++               help="""
++With ``end_wait_when_service_down``, the wait ends early only for a
++notification handled at most this many seconds after it was generated. An
++older one, a retry or one that was held up, gets the full wait, since its
++host may be back with a nova-compute that hasn't reported yet, so that nova
++still shows the service down while the host starts its instances again.
++Keep it above the longest time a monitor's send can take (its API timeout
++times the attempts) and below the time a failed host takes to boot and
++start nova-compute again.
++    """),
+ ]
+ 
+ instance_failure_options = [
+diff --git a/masakari/engine/drivers/taskflow/host_failure.py b/masakari/engine/drivers/taskflow/host_failure.py
+index a35aa60..5a842b9 100644
+--- a/masakari/engine/drivers/taskflow/host_failure.py
++++ b/masakari/engine/drivers/taskflow/host_failure.py
+@@ -13,6 +13,8 @@
+ #    License for the specific language governing permissions and limitations
+ #    under the License.
+ 
++import time
++
+ import eventlet
+ from eventlet import greenpool
+ 
+@@ -43,20 +45,83 @@ TASKFLOW_CONF = cfg.CONF.taskflow_driver_recovery_flows
+ 
+ class DisableComputeServiceTask(base.MasakariTask):
+     def __init__(self, context, novaclient, **kwargs):
+-        kwargs['requires'] = ["host_name"]
++        kwargs['requires'] = ["host_name", "notification_uuid"]
+         super(DisableComputeServiceTask, self).__init__(context, novaclient,
+                                                         **kwargs)
+ 
+-    def execute(self, host_name):
++    def _wait_for_service_down(self, host_name):
++        """Wait until nova shows the service down, at most the usual wait."""
++        wait = CONF.wait_period_after_service_update
++        # Each check is a nova call; a deadline keeps slow calls from
++        # stretching the wait past wait_period_after_service_update.
++        start = time.monotonic()
++        deadline = start + wait
++        while True:
++            try:
++                down = self.novaclient.is_service_down(self.context,
++                                                       host_name)
++            except Exception as e:
++                # nova or a proxy in front of it can fail in ways
++                # translate_nova_exception doesn't map; wait the rest.
++                remaining = max(0, deadline - time.monotonic())
++                LOG.warning("Could not read the compute service state of "
++                            "host %(host)s, waiting %(wait)d sec instead: "
++                            "%(error)s", {'host': host_name,
++                                          'wait': remaining, 'error': e})
++                eventlet.sleep(remaining)
++                return
++            if down:
++                msg = ("Compute service on host '%(host)s' is down in nova "
++                       "after %(waited)d sec" % {
++                           'host': host_name,
++                           'waited': time.monotonic() - start})
++                LOG.info(msg)
++                self.update_details(msg, 0.5)
++                return
++            remaining = deadline - time.monotonic()
++            if remaining <= 0:
++                LOG.info("Compute service on host %(host)s is still up in "
++                         "nova after %(wait)s sec", {'host': host_name,
++                                                     'wait': wait})
++                return
++            eventlet.sleep(min(max(CONF.verify_interval, 1), remaining))
++
++    def _notification_is_late(self, notification_uuid):
++        """Return True if the notification was generated a while ago."""
++        if not notification_uuid:
++            return False
++        notification = objects.Notification.get_by_uuid(
++            self.context, notification_uuid)
++        age = (timeutils.utcnow() -
++               notification.generated_time.replace(tzinfo=None))
++        max_age = CONF.host_failure.end_wait_max_notification_age
++        if age.total_seconds() <= max_age:
++            return False
++        LOG.info("Notification %(uuid)s was generated %(age)d sec ago, more "
++                 "than %(max)d sec, so its host may be back; waiting the "
++                 "full %(wait)d sec", {
++                     'uuid': notification_uuid,
++                     'age': age.total_seconds(), 'max': max_age,
++                     'wait': CONF.wait_period_after_service_update})
++        return True
++
++    def execute(self, host_name, notification_uuid=None):
+         msg = "Disabling compute service on host: '%s'" % host_name
+         self.update_details(msg)
+         self.novaclient.enable_disable_service(self.context, host_name,
+             reason=CONF.host_failure.service_disable_reason)
+-        # Sleep until nova-compute service is marked as disabled.
+-        log_msg = ("Sleeping %(wait)s sec before starting recovery "
+-               "thread until nova recognizes the node down.")
+-        LOG.info(log_msg, {'wait': CONF.wait_period_after_service_update})
+-        eventlet.sleep(CONF.wait_period_after_service_update)
++        # A late or retried notification gets the full wait, as without the
++        # option: a host that came back can show down in nova until its new
++        # nova-compute reports, which is when nova starts refusing.
++        if (CONF.host_failure.end_wait_when_service_down and
++                not self._notification_is_late(notification_uuid)):
++            self._wait_for_service_down(host_name)
++        else:
++            # Sleep until nova-compute service is marked as disabled.
++            log_msg = ("Sleeping %(wait)s sec before starting recovery "
++                   "thread until nova recognizes the node down.")
++            LOG.info(log_msg, {'wait': CONF.wait_period_after_service_update})
++            eventlet.sleep(CONF.wait_period_after_service_update)
+         msg = "Disabled compute service on host: '%s'" % host_name
+         self.update_details(msg, 1.0)
+ 
+diff --git a/masakari/tests/unit/compute/test_nova.py b/masakari/tests/unit/compute/test_nova.py
+index 23ab190..480425d 100644
+--- a/masakari/tests/unit/compute/test_nova.py
++++ b/masakari/tests/unit/compute/test_nova.py
+@@ -255,6 +255,29 @@ class NovaApiTestCase(base.TestCase):
+             self.assertRaises(type(error), self.api.get_image_properties,
+                               self.ctx, 'fake-image')
+ 
++    @mock.patch('masakari.compute.nova.novaclient')
++    def test_is_service_down(self, mock_novaclient):
++        mock_services = mock.MagicMock()
++        mock_novaclient.return_value = mock.MagicMock(services=mock_services)
++        for state, down in (('down', True), ('up', False)):
++            mock_services.list.return_value = [mock.MagicMock(state=state)]
++            self.assertEqual(down,
++                             self.api.is_service_down(self.ctx, 'fake'))
++        mock_services.list.assert_called_with(
++            host='fake', binary='nova-compute')
++        mock_services.force_down.assert_not_called()
++
++    @mock.patch('masakari.compute.nova.novaclient')
++    def test_is_service_down_no_service(self, mock_novaclient):
++        mock_services = mock.MagicMock()
++        mock_novaclient.return_value = mock.MagicMock(services=mock_services)
++        mock_services.list.return_value = []
++
++        err = self.assertRaises(exception.MasakariException,
++                                self.api.is_service_down, self.ctx, 'fake')
++
++        self.assertIn('No nova-compute service found on host fake', str(err))
++
+     @mock.patch('masakari.compute.nova.novaclient')
+     def test_enable_disable_service_enable(self, mock_novaclient):
+         host = 'fake'
+diff --git a/masakari/tests/unit/engine/drivers/taskflow/test_host_failure_flow.py b/masakari/tests/unit/engine/drivers/taskflow/test_host_failure_flow.py
+index 2f1c117..170d344 100644
+--- a/masakari/tests/unit/engine/drivers/taskflow/test_host_failure_flow.py
++++ b/masakari/tests/unit/engine/drivers/taskflow/test_host_failure_flow.py
+@@ -17,9 +17,11 @@
+ Unit Tests for host failure TaskFlow
+ """
+ import copy
++import datetime
+ from unittest import mock
+ 
+ import ddt
++from oslo_utils import timeutils
+ 
+ from masakari.compute import nova
+ from masakari import conf
+@@ -890,3 +892,219 @@ class HostFailureTestCase(base.TestCase):
+         # will not be called.
+         self.assertEqual(0, len(self.fake_client.servers.reset_state_calls))
+         self.assertEqual(0, len(self.fake_client.servers.stop_calls))
++
++
++@mock.patch.object(host_failure.eventlet, 'sleep')
++@mock.patch.object(nova.API, 'is_service_down')
++@mock.patch.object(nova.API, 'enable_disable_service')
++@mock.patch('masakari.engine.drivers.taskflow.base.MasakariTask.'
++            'update_details')
++class DisableComputeServiceEndWaitTestCase(base.TestCase):
++    """[host_failure] end_wait_when_service_down."""
++
++    def setUp(self):
++        super(DisableComputeServiceEndWaitTestCase, self).setUp()
++        self.ctxt = context.get_admin_context()
++        self.novaclient = nova.API()
++        self.override_config("wait_period_after_service_update", 180)
++        self.task = host_failure.DisableComputeServiceTask(self.ctxt,
++                                                           self.novaclient)
++        # A fake clock that only moves when the task sleeps, or when a
++        # check is made slow on purpose.
++        self.now = 0.0
++        p = mock.patch.object(host_failure.time, 'monotonic',
++                              side_effect=lambda: self.now)
++        p.start()
++        self.addCleanup(p.stop)
++
++    def _on(self, mock_sleep):
++        self.override_config("end_wait_when_service_down", True,
++                             "host_failure")
++
++        def _sleep(seconds):
++            self.now += seconds
++        mock_sleep.side_effect = _sleep
++
++    def _sleeps(self, mock_sleep):
++        return [c[0][0] for c in mock_sleep.call_args_list]
++
++    def test_default_disables_and_waits(self, mock_notify, mock_disable,
++                                        mock_down, mock_sleep):
++        self.task.execute('fake-host')
++
++        mock_disable.assert_called_once_with(
++            self.ctxt, 'fake-host',
++            reason=CONF.host_failure.service_disable_reason)
++        mock_down.assert_not_called()
++        mock_sleep.assert_called_once_with(180)
++        mock_notify.assert_has_calls([
++            mock.call("Disabling compute service on host: 'fake-host'"),
++            mock.call("Disabled compute service on host: 'fake-host'", 1.0)])
++
++    def test_already_down_does_not_wait(self, mock_notify, mock_disable,
++                                        mock_down, mock_sleep):
++        self._on(mock_sleep)
++        mock_down.return_value = True
++
++        self.task.execute('fake-host')
++
++        mock_down.assert_called_once_with(self.ctxt, 'fake-host')
++        mock_sleep.assert_not_called()
++        mock_notify.assert_has_calls([
++            mock.call("Disabling compute service on host: 'fake-host'"),
++            mock.call("Compute service on host 'fake-host' is down in nova "
++                      "after 0 sec", 0.5),
++            mock.call("Disabled compute service on host: 'fake-host'", 1.0)])
++
++    def test_wait_ends_when_service_goes_down(self, mock_notify,
++                                              mock_disable, mock_down,
++                                              mock_sleep):
++        self._on(mock_sleep)
++        mock_down.side_effect = [False, False, True]
++
++        self.task.execute('fake-host')
++
++        self.assertEqual(3, mock_down.call_count)
++        self.assertEqual([1, 1], self._sleeps(mock_sleep))
++        mock_notify.assert_any_call(
++            "Compute service on host 'fake-host' is down in nova after "
++            "2 sec", 0.5)
++
++    def test_checks_every_verify_interval(self, mock_notify, mock_disable,
++                                          mock_down, mock_sleep):
++        self._on(mock_sleep)
++        self.override_config("verify_interval", 3)
++        mock_down.side_effect = [False, True]
++
++        self.task.execute('fake-host')
++
++        self.assertEqual([3], self._sleeps(mock_sleep))
++
++    def test_still_up_waits_the_full_period(self, mock_notify, mock_disable,
++                                            mock_down, mock_sleep):
++        self._on(mock_sleep)
++        self.override_config("wait_period_after_service_update", 5)
++        mock_down.return_value = False
++
++        self.task.execute('fake-host')
++
++        # Checked at 0 to 5 s, then recovery goes on after the usual wait,
++        # as without the option.
++        self.assertEqual(6, mock_down.call_count)
++        self.assertEqual(5, self.now)
++        mock_notify.assert_has_calls([
++            mock.call("Disabling compute service on host: 'fake-host'"),
++            mock.call("Disabled compute service on host: 'fake-host'", 1.0)])
++
++    def test_slow_checks_do_not_stretch_the_wait(self, mock_notify,
++                                                 mock_disable, mock_down,
++                                                 mock_sleep):
++        self._on(mock_sleep)
++        self.override_config("wait_period_after_service_update", 10)
++
++        def _slow_check(ctx, host):
++            self.now += 0.5
++            return False
++        mock_down.side_effect = _slow_check
++
++        self.task.execute('fake-host')
++
++        # Each check takes 0.5 s; the wait still ends at 10 s, not 15 s.
++        self.assertLessEqual(self.now, 10.5)
++
++    @mock.patch.object(host_failure.LOG, 'warning')
++    def test_state_read_failure_waits_the_rest(self, mock_warning,
++                                               mock_notify, mock_disable,
++                                               mock_down, mock_sleep):
++        self._on(mock_sleep)
++        mock_down.side_effect = [False, exception.MasakariException('x')]
++
++        self.task.execute('fake-host')
++
++        mock_warning.assert_called_once()
++        self.assertEqual([1, 179], self._sleeps(mock_sleep))
++
++    @mock.patch.object(host_failure.LOG, 'warning')
++    def test_untranslated_error_waits_instead(self, mock_warning,
++                                              mock_notify, mock_disable,
++                                              mock_down, mock_sleep):
++        # A novaclient error that translate_nova_exception doesn't map,
++        # such as a 503 from a proxy in front of nova.
++        self._on(mock_sleep)
++        mock_down.side_effect = Exception('503 Service Unavailable')
++
++        self.task.execute('fake-host')
++
++        mock_warning.assert_called_once()
++        mock_sleep.assert_called_once_with(180)
++
++    def _notification(self, age):
++        generated = timeutils.utcnow() - datetime.timedelta(seconds=age)
++        p = mock.patch.object(
++            objects.Notification, 'get_by_uuid',
++            return_value=mock.Mock(generated_time=generated.replace(
++                tzinfo=datetime.timezone.utc)))
++        p.start()
++        self.addCleanup(p.stop)
++
++    def test_fresh_notification_ends_the_wait(self, mock_notify,
++                                              mock_disable, mock_down,
++                                              mock_sleep):
++        self._on(mock_sleep)
++        self._notification(age=5)
++        mock_down.return_value = True
++
++        self.task.execute('fake-host', uuids.notification)
++
++        mock_down.assert_called_once_with(self.ctxt, 'fake-host')
++        mock_sleep.assert_not_called()
++
++    def test_slow_send_still_ends_the_wait(self, mock_notify, mock_disable,
++                                          mock_down, mock_sleep):
++        # A send whose API calls time out and are retried can take about
++        # 130 s, with the same generated time on every attempt.
++        self._on(mock_sleep)
++        self._notification(age=135)
++        mock_down.return_value = True
++
++        self.task.execute('fake-host', uuids.notification)
++
++        mock_down.assert_called_once_with(self.ctxt, 'fake-host')
++        mock_sleep.assert_not_called()
++
++    def test_late_notification_waits_the_full_period(self, mock_notify,
++                                                     mock_disable,
++                                                     mock_down, mock_sleep):
++        # A retry, or a notification held up while the host came back.
++        self._on(mock_sleep)
++        self._notification(age=400)
++        mock_down.return_value = True
++
++        self.task.execute('fake-host', uuids.notification)
++
++        mock_down.assert_not_called()
++        self.assertEqual([180], self._sleeps(mock_sleep))
++        mock_notify.assert_has_calls([
++            mock.call("Disabling compute service on host: 'fake-host'"),
++            mock.call("Disabled compute service on host: 'fake-host'", 1.0)])
++
++    def test_max_notification_age_is_configurable(self, mock_notify,
++                                                  mock_disable, mock_down,
++                                                  mock_sleep):
++        self._on(mock_sleep)
++        self.override_config("end_wait_max_notification_age", 600,
++                             "host_failure")
++        self._notification(age=400)
++        mock_down.return_value = True
++
++        self.task.execute('fake-host', uuids.notification)
++
++        mock_down.assert_called_once_with(self.ctxt, 'fake-host')
++        mock_sleep.assert_not_called()
++
++
++class EndWaitDefaultTestCase(base.TestCase):
++
++    def test_end_wait_is_off_by_default(self):
++        self.assertFalse(CONF.host_failure.end_wait_when_service_down)
++        self.assertEqual(180, CONF.host_failure.end_wait_max_notification_age)
+-- 
+2.34.1
+

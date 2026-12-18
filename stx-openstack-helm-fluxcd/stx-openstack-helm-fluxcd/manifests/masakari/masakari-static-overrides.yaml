@@ -271,9 +271,10 @@ jobs:
 # and fills in the provisioned compute hosts. The app owns this segment: the
 # Job and the CronJob put back changes made to it and remove hosts added to it
 # by hand. A host that is in another segment is left there, so make your own
-# segments with the openstack CLI, not with overrides. To stop the app
-# writing stx-compute, set stx_compute.enabled to false through user
-# overrides; an empty host list empties the segment instead.
+# segments with the openstack CLI, not with overrides. The only user overrides
+# the app accepts here are bootstrap.structured.segments.stx_compute.
+# exclude_hosts, a list of hosts to keep out of stx-compute, and
+# stx_compute.enabled set to false, to stop the app writing stx-compute.
 bootstrap:
   enabled: false
   ks_user: admin

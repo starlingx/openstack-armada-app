@@ -189,3 +189,50 @@ class MasakariBootstrapOverrideTest(dbbase.ControllerHostTestCase):
         self.assertEqual(self.masakari._get_bootstrap_overrides(),
                          {'enabled': False})
         get_hosts.assert_not_called()
+
+    @mock.patch('k8sapp_openstack.helm.masakari._get_value_from_application',
+                return_value=['compute-1', 'compute-9'])
+    @mock.patch('k8sapp_openstack.helm.masakari.get_hosts_uuids',
+                return_value=[{'name': 'compute-1', 'uuid': 'b'},
+                              {'name': 'compute-0', 'uuid': 'a'}])
+    @mock.patch('sysinv.common.utils.is_aio_simplex_system',
+                return_value=False)
+    def test_bootstrap_exclude_hosts(self, _simplex, _hosts, get_value):
+        # Excluded hosts are left out, so the Job removes them and doesn't add
+        # them back. A name that isn't a host yet is just ignored.
+        bootstrap = self.masakari._get_bootstrap_overrides()
+
+        self.assertEqual(
+            bootstrap['structured']['segments']['stx_compute']['hosts'],
+            ['compute-0'])
+        get_value.assert_called_once_with(
+            [], app_constants.HELM_CHART_MASAKARI,
+            app_constants.OVERRIDE_MASAKARI_EXCLUDE_HOSTS)
+
+    @mock.patch('k8sapp_openstack.helm.masakari._get_value_from_application',
+                return_value='compute-1')
+    @mock.patch('k8sapp_openstack.helm.masakari.get_hosts_uuids',
+                return_value=[{'name': 'compute-1', 'uuid': 'b'},
+                              {'name': 'compute-0', 'uuid': 'a'}])
+    @mock.patch('sysinv.common.utils.is_aio_simplex_system',
+                return_value=False)
+    def test_bootstrap_exclude_hosts_not_a_list(self, *_):
+        # The pre-apply check reports it; the host list is left whole.
+        bootstrap = self.masakari._get_bootstrap_overrides()
+
+        self.assertEqual(
+            bootstrap['structured']['segments']['stx_compute']['hosts'],
+            ['compute-0', 'compute-1'])
+
+    @mock.patch('k8sapp_openstack.helm.masakari._get_value_from_application',
+                side_effect=exception.KubeAppNotFound(name='stx-openstack'))
+    @mock.patch('k8sapp_openstack.helm.masakari.get_hosts_uuids',
+                return_value=[{'name': 'compute-0', 'uuid': 'a'}])
+    @mock.patch('sysinv.common.utils.is_aio_simplex_system',
+                return_value=False)
+    def test_bootstrap_exclude_hosts_no_app(self, *_):
+        bootstrap = self.masakari._get_bootstrap_overrides()
+
+        self.assertEqual(
+            bootstrap['structured']['segments']['stx_compute']['hosts'],
+            ['compute-0'])

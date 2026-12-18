@@ -19,11 +19,13 @@ from sysinv.api.controllers.v1 import utils
 from sysinv.common import constants
 from sysinv.common import exception
 from sysinv.common import kubernetes
+from sysinv.common import utils as cutils
 from sysinv.helm import common
 from sysinv.helm import lifecycle_base as base
 from sysinv.helm import lifecycle_utils as lifecycle_utils
 from sysinv.helm.lifecycle_constants import LifecycleConstants
 from tsconfig import tsconfig as tsc
+import yaml
 
 from k8sapp_openstack import utils as app_utils
 from k8sapp_openstack.common import artifacts
@@ -126,6 +128,9 @@ class OpenstackAppLifecycleOperator(base.AppLifecycleOperator):
                     hook_info.operation == constants.APP_REMOVE_OP and \
                          hook_info.relative_timing == LifecycleConstants.APP_LIFECYCLE_TIMING_PRE:
                 return self._pre_remove_check(conductor_obj, app, hook_info)
+            elif hook_info.operation == constants.APP_UPDATE_OP and \
+                    hook_info.relative_timing == LifecycleConstants.APP_LIFECYCLE_TIMING_PRE:
+                return self._pre_update_check(conductor_obj, app, hook_info)
 
         # Manifest
         elif hook_info.lifecycle_type == LifecycleConstants.APP_LIFECYCLE_TYPE_MANIFEST:
@@ -719,6 +724,123 @@ class OpenstackAppLifecycleOperator(base.AppLifecycleOperator):
 
         # Check NetApp dual-SAN StorageClass sanType configuration
         self._semantic_check_netapp_san_storageclasses()
+
+        # Check the masakari user overrides only use what the app supports
+        self._semantic_check_masakari_overrides(conductor_obj.dbapi, app,
+                                                hook_info)
+
+    def _semantic_check_masakari_overrides(self, dbapi, app, hook_info,
+                                           update=False):
+        """Reject masakari user overrides that fight the bootstrap Job.
+
+        The app owns the stx-compute segment and the operator makes any other
+        segment with the openstack CLI. Fails a manual apply or update; on an
+        automatic re-apply it only logs, since a failed check there would hold
+        up the whole application re-apply.
+        """
+        # An update is checked even with the chart disabled, since the new
+        # version can turn it on and the overrides are carried over.
+        if not update and not cutils.is_chart_enabled(
+                dbapi, app.name, app_constants.HELM_CHART_MASAKARI,
+                common.HELM_NS_OPENSTACK):
+            return
+
+        # Read the overrides of the app passed in, not a lookup by name: on
+        # apply that is the app being applied, on update the old app.
+        try:
+            override = dbapi.helm_override_get(
+                app_id=app.id, name=app_constants.HELM_CHART_MASAKARI,
+                namespace=common.HELM_NS_OPENSTACK)
+        except exception.HelmOverrideNotFound:
+            return
+        user = yaml.safe_load(override.user_overrides or '') or {}
+        if not isinstance(user, dict):
+            return
+        # Check for the key, not its value: helm drops a key set to null,
+        # which removes the chart default just like an override would.
+        bootstrap = user.get('bootstrap')
+        manifests = user.get('manifests')
+
+        errors = []
+        if isinstance(manifests, dict) and 'job_bootstrap' in manifests:
+            errors.append("manifests.job_bootstrap")
+        exclude_hosts = None
+        if 'bootstrap' in user and not isinstance(bootstrap, dict):
+            errors.append("bootstrap")
+        elif bootstrap:
+            for key in ('script', 'enabled'):
+                if key in bootstrap:
+                    errors.append("bootstrap.%s" % key)
+            structured = bootstrap.get('structured')
+            if ('structured' in bootstrap and
+                    not isinstance(structured, dict)):
+                errors.append("bootstrap.structured")
+                structured = None
+            segments = (structured or {}).get('segments')
+            if ('segments' in (structured or {}) and
+                    not isinstance(segments, dict)):
+                errors.append("bootstrap.structured.segments")
+                segments = None
+            for name, segment in (segments or {}).items():
+                prefix = "bootstrap.structured.segments.%s" % name
+                if name != app_constants.MASAKARI_SEGMENT_KEY:
+                    errors.append(prefix)
+                    continue
+                if not isinstance(segment, dict):
+                    errors.append(prefix)
+                    continue
+                for key in segment:
+                    if key not in app_constants.MASAKARI_SEGMENT_USER_KEYS:
+                        errors.append("%s.%s" % (prefix, key))
+                exclude_hosts = segment.get('exclude_hosts')
+
+        if exclude_hosts is not None:
+            if (not isinstance(exclude_hosts, list) or
+                    not all(isinstance(h, str) for h in exclude_hosts)):
+                errors.append("%s must be a list of host names" %
+                              app_constants.OVERRIDE_MASAKARI_EXCLUDE_HOSTS)
+            else:
+                known = {h.hostname for h in dbapi.ihost_get_list()}
+                unknown = sorted(set(exclude_hosts) - known)
+                if unknown:
+                    # Not an error, so a host can be excluded before it's added.
+                    LOG.warning("Masakari exclude_hosts names hosts that "
+                                "don't exist: %s", ", ".join(unknown))
+
+        if not errors:
+            return
+
+        msg = ("Unsupported masakari user overrides: %s. Make failover "
+               "segments with the openstack CLI; the app only manages "
+               "stx-compute. To keep hosts out of it, use %s; to stop the app "
+               "managing it, set bootstrap.structured.segments.stx_compute."
+               "enabled to false." %
+               (", ".join(errors),
+                app_constants.OVERRIDE_MASAKARI_EXCLUDE_HOSTS))
+        if hook_info.mode == LifecycleConstants.APP_LIFECYCLE_MODE_MANUAL:
+            raise exception.LifecycleSemanticCheckException(msg)
+        LOG.error(msg)
+
+    def _pre_update_check(self, conductor_obj, app, hook_info):
+        """Semantic check for evaluating app manual update
+
+        sysinv runs it on the applied app (FROM_APP) and then on the new
+        app (TO_APP), the second time with conductor_obj None.
+
+        :param conductor_obj: conductor object
+        :param app: AppOperator.Application object
+        :param hook_info: LifecycleHookInfo object
+
+        """
+        if (hook_info[LifecycleConstants.EXTRA] or {}).get(
+                LifecycleConstants.FROM_APP):
+            # application-update runs no apply check, so check the old
+            # app's overrides here, before the update carries them over.
+            # --reuse-user-overrides is not passed to the plugin, so with
+            # false this can reject overrides that would not be carried
+            # over. Remove the override before the update to get past it.
+            self._semantic_check_masakari_overrides(
+                conductor_obj.dbapi, app, hook_info, update=True)
 
     def _pre_remove_check(self, conductor_obj, app, hook_info):
         """Semantic check for evaluating app manual remove

@@ -291,6 +291,15 @@ NETAPP_FC_BACKUP_DRIVER = "cinder.backup.drivers.posix.PosixBackupDriver"
 CINDER_BACKUP_MOUNT_POINT_BASE = "/var/lib/cinder/backup_mount"
 OVERRIDE_BACKUP_MOUNT_POINT_BASE = "conf.cinder.DEFAULT.backup_mount_point_base"
 
+# Masakari Definitions
+# The app owns one failover segment, stx-compute; the operator owns the rest
+# and makes them with the openstack CLI. In the masakari user overrides only
+# these two stx_compute keys are supported.
+MASAKARI_SEGMENT_KEY = 'stx_compute'
+MASAKARI_SEGMENT_USER_KEYS = ('enabled', 'exclude_hosts')
+OVERRIDE_MASAKARI_EXCLUDE_HOSTS = \
+    'bootstrap.structured.segments.stx_compute.exclude_hosts'
+
 # Glance Definitions
 GLANCE_BACKEND_RBD = 'rbd'
 GLANCE_BACKEND_PVC = 'pvc'

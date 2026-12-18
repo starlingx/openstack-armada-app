@@ -14,9 +14,11 @@ from sysinv.common import constants
 from sysinv.common import exception
 from sysinv.helm import common
 from sysinv.helm.lifecycle_constants import LifecycleConstants
+from sysinv.helm.lifecycle_hook import LifecycleHookInfo
 from sysinv.tests import base
 from sysinv.tests.db import base as dbbase
 from sysinv.tests.db import utils as dbutils
+import yaml
 
 from k8sapp_openstack.common import artifacts
 from k8sapp_openstack.common import constants as app_constants
@@ -4699,7 +4701,8 @@ class OpenstackAppLifecycleArtifactSemanticCheckTest(dbbase.BaseHostTestCase):
                      '_semantic_check_vswitch_config',
                      '_semantic_check_datanetwork_config',
                      '_semantic_check_oidc_config',
-                     '_semantic_check_netapp_san_storageclasses'):
+                     '_semantic_check_netapp_san_storageclasses',
+                     '_semantic_check_masakari_overrides'):
             self._patch(self.lifecycle, name)
         self._patch(lifecycle_openstack.utils.HostHelper,
                     'get_active_controller')
@@ -4755,3 +4758,259 @@ class OpenstackAppLifecycleArtifactSemanticCheckTest(dbbase.BaseHostTestCase):
         self.assertEqual(['artifacts', 'storage'], self.order)
         self.storage.assert_called_once_with()
         self.assertEqual([], self.warnings())
+
+
+class MasakariOverridesCheckTest(base.TestCase):
+    """The pre-apply check on the masakari user overrides."""
+
+    def setUp(self):
+        super(MasakariOverridesCheckTest, self).setUp()
+        self.lifecycle = lifecycle_openstack.OpenstackAppLifecycleOperator()
+        self.app = mock.Mock()
+        self.app.name = 'stx-openstack'
+        self.dbapi = mock.Mock()
+        self.dbapi.ihost_get_list.return_value = [
+            mock.Mock(hostname='controller-0'),
+            mock.Mock(hostname='compute-0'),
+        ]
+        self.app.id = 7
+        self.overrides = {}
+        self.dbapi.helm_override_get.side_effect = self._override_row
+        p = mock.patch(_LIFECYCLE_MOD + '.cutils.is_chart_enabled',
+                       return_value=True)
+        self.chart_enabled = p.start()
+        self.addCleanup(p.stop)
+
+    def _override_row(self, app_id, name, namespace):
+        self.assertEqual(app_id, self.app.id)
+        self.assertEqual(name, app_constants.HELM_CHART_MASAKARI)
+        self.assertEqual(namespace, 'openstack')
+        return mock.Mock(user_overrides=yaml.safe_dump(self.overrides)
+                         if self.overrides else None)
+
+    def _check(self, mode=LifecycleConstants.APP_LIFECYCLE_MODE_MANUAL):
+        hook_info = mock.Mock(mode=mode)
+        self.lifecycle._semantic_check_masakari_overrides(
+            self.dbapi, self.app, hook_info)
+
+    def _segments(self, **segments):
+        self.overrides = {'bootstrap': {'structured': {'segments': segments}}}
+
+    def _message(self, *keys):
+        return ('Unsupported masakari user overrides: %s. Make failover '
+                'segments with the openstack CLI' % ', '.join(keys))
+
+    def _assert_rejected(self, *keys):
+        """A manual apply fails with the full message."""
+        err = self.assertRaises(exception.LifecycleSemanticCheckException,
+                                self._check)
+        self.assertIn(self._message(*keys), str(err))
+
+    def _assert_logged(self, *keys):
+        """An automatic re-apply only logs the same message."""
+        with mock.patch(_LIFECYCLE_MOD + '.LOG') as log:
+            self._check(LifecycleConstants.APP_LIFECYCLE_MODE_AUTO)
+        log.error.assert_called_once()
+        self.assertIn(self._message(*keys), log.error.call_args[0][0])
+
+    def test_no_overrides(self):
+        self._check()
+
+    def test_chart_disabled(self):
+        self.chart_enabled.return_value = False
+        self.overrides = {'bootstrap': {'script': 'echo hi'}}
+        self._check()
+        self.dbapi.helm_override_get.assert_not_called()
+
+    def test_no_override_row(self):
+        self.dbapi.helm_override_get.side_effect = (
+            exception.HelmOverrideNotFound(name='masakari',
+                                           namespace='openstack'))
+        self._check()
+
+    def test_reads_the_app_being_applied(self):
+        """The row read is the one of the app passed in, not a lookup."""
+        self.overrides = {'bootstrap': {'script': 'echo hi'}}
+        with mock.patch(_LIFECYCLE_MOD + '.app_utils') as app_utils:
+            self._assert_rejected('bootstrap.script')
+        app_utils.find_openstack_app.assert_not_called()
+        app_utils._get_value_from_application.assert_not_called()
+
+    def test_overrides_not_a_map(self):
+        self.dbapi.helm_override_get.side_effect = None
+        self.dbapi.helm_override_get.return_value = mock.Mock(
+            user_overrides='- a list')
+        self._check()
+
+    def test_opt_out_and_exclude_hosts(self):
+        self._segments(stx_compute={'enabled': False,
+                                    'exclude_hosts': ['compute-0']})
+        with mock.patch(_LIFECYCLE_MOD + '.LOG') as log:
+            self._check()
+            log.warning.assert_not_called()
+
+    def test_exclude_unknown_host_warns(self):
+        self._segments(stx_compute={'exclude_hosts': ['compute-0', 'compute-7']})
+        with mock.patch(_LIFECYCLE_MOD + '.LOG') as log:
+            self._check()
+            log.warning.assert_called_once()
+            self.assertIn('compute-7', log.warning.call_args[0][1])
+
+    def test_exclude_hosts_not_a_list(self):
+        self._segments(stx_compute={'exclude_hosts': 'compute-0'})
+        self.assertRaisesRegex(
+            exception.LifecycleSemanticCheckException,
+            'exclude_hosts must be a list of host names', self._check)
+
+    def test_other_segment_manual(self):
+        self._segments(rack_a={'hosts': ['compute-0']})
+        self._assert_rejected('bootstrap.structured.segments.rack_a')
+
+    def test_other_segment_auto(self):
+        self._segments(rack_a={'hosts': ['compute-0']})
+        self._assert_logged('bootstrap.structured.segments.rack_a')
+
+    def test_stx_compute_hosts_manual(self):
+        self._segments(stx_compute={'hosts': ['compute-0'],
+                                    'recovery_method': 'reserved_host'})
+        self._assert_rejected(
+            'bootstrap.structured.segments.stx_compute.hosts',
+            'bootstrap.structured.segments.stx_compute.recovery_method')
+
+    def test_stx_compute_hosts_auto(self):
+        self._segments(stx_compute={'hosts': ['compute-0'],
+                                    'recovery_method': 'reserved_host'})
+        self._assert_logged(
+            'bootstrap.structured.segments.stx_compute.hosts',
+            'bootstrap.structured.segments.stx_compute.recovery_method')
+
+    def test_bootstrap_script_and_enabled_manual(self):
+        self.overrides = {'bootstrap': {'script': 'echo hi', 'enabled': False}}
+        self._assert_rejected('bootstrap.script', 'bootstrap.enabled')
+
+    def test_bootstrap_script_and_enabled_auto(self):
+        self.overrides = {'bootstrap': {'script': 'echo hi', 'enabled': False}}
+        self._assert_logged('bootstrap.script', 'bootstrap.enabled')
+
+    def test_job_bootstrap_manual(self):
+        self.overrides = {'manifests': {'job_bootstrap': False}}
+        self._assert_rejected('manifests.job_bootstrap')
+
+    def test_job_bootstrap_auto(self):
+        self.overrides = {'manifests': {'job_bootstrap': False}}
+        self._assert_logged('manifests.job_bootstrap')
+
+    def test_bootstrap_not_a_map_manual(self):
+        self.overrides = {'bootstrap': 'off'}
+        self._assert_rejected('bootstrap')
+
+    def test_structured_not_a_map_manual(self):
+        self.overrides = {'bootstrap': {'structured': 'foo'}}
+        self._assert_rejected('bootstrap.structured')
+
+    def test_structured_not_a_map_auto(self):
+        self.overrides = {'bootstrap': {'structured': 'foo'}}
+        self._assert_logged('bootstrap.structured')
+
+    def test_bootstrap_not_a_map_auto(self):
+        self.overrides = {'bootstrap': 'off'}
+        self._assert_logged('bootstrap')
+
+    def test_job_bootstrap_null(self):
+        self.overrides = {'manifests': {'job_bootstrap': None}}
+        self._assert_rejected('manifests.job_bootstrap')
+
+    def test_bootstrap_null(self):
+        self.overrides = {'bootstrap': None}
+        self._assert_rejected('bootstrap')
+
+    def test_structured_null(self):
+        self.overrides = {'bootstrap': {'structured': None}}
+        self._assert_rejected('bootstrap.structured')
+
+    def test_segments_null(self):
+        self.overrides = {'bootstrap': {'structured': {'segments': None}}}
+        self._assert_rejected('bootstrap.structured.segments')
+
+    def test_exclude_hosts_null(self):
+        """exclude_hosts has no chart default, so null is the same as unset."""
+        self._segments(stx_compute={'exclude_hosts': None})
+        self._check()
+
+    @mock.patch(_LIFECYCLE_MOD + '.utils.HostHelper.get_active_controller')
+    @mock.patch(_LIFECYCLE_MOD + '.utils.is_host_simplex_controller',
+                return_value=False)
+    def test_called_from_pre_apply_check(self, *_):
+        for name in ('_semantic_check_dc_system_type',
+                     '_semantic_check_artifacts',
+                     '_semantic_check_storage_backends',
+                     '_semantic_check_vswitch_config',
+                     '_semantic_check_datanetwork_config',
+                     '_semantic_check_oidc_config',
+                     '_semantic_check_netapp_san_storageclasses'):
+            p = mock.patch.object(self.lifecycle, name)
+            p.start()
+            self.addCleanup(p.stop)
+        conductor = mock.Mock(dbapi=self.dbapi)
+        hook_info = mock.Mock(mode=LifecycleConstants.APP_LIFECYCLE_MODE_MANUAL)
+        with mock.patch.object(self.lifecycle,
+                               '_semantic_check_masakari_overrides') as check:
+            self.lifecycle._pre_apply_check(conductor, self.app, hook_info)
+        check.assert_called_once_with(self.dbapi, self.app, hook_info)
+
+    def _update_hook(self, from_app=True):
+        hook_info = LifecycleHookInfo()
+        hook_info.init(LifecycleConstants.APP_LIFECYCLE_MODE_MANUAL,
+                       LifecycleConstants.APP_LIFECYCLE_TYPE_SEMANTIC_CHECK,
+                       LifecycleConstants.APP_LIFECYCLE_TIMING_PRE,
+                       constants.APP_UPDATE_OP)
+        if from_app:
+            hook_info[LifecycleConstants.EXTRA][
+                LifecycleConstants.FROM_APP] = True
+        return hook_info
+
+    def _update(self, hook_info, conductor=True):
+        if conductor:
+            conductor = mock.Mock(dbapi=self.dbapi)
+        else:
+            conductor = None
+        with mock.patch.object(lifecycle_openstack.base.AppLifecycleOperator,
+                               'app_lifecycle_actions') as base_actions:
+            self.lifecycle.app_lifecycle_actions(
+                None, conductor, mock.Mock(), self.app, hook_info)
+        return base_actions
+
+    def test_update_rejects_the_old_app_overrides(self):
+        """application-update checks what it would carry over."""
+        self.overrides = {'bootstrap': {'script': 'echo hi'}}
+        err = self.assertRaises(exception.LifecycleSemanticCheckException,
+                                self._update, self._update_hook())
+        self.assertIn(self._message('bootstrap.script'), str(err))
+
+    def test_update_checks_a_disabled_chart_too(self):
+        """The new version can turn the chart on, so disabled is checked."""
+        self.chart_enabled.return_value = False
+        self.overrides = {'bootstrap': {'script': 'echo hi'}}
+        self.assertRaises(exception.LifecycleSemanticCheckException,
+                          self._update, self._update_hook())
+
+    def test_update_with_supported_overrides_goes_on(self):
+        self._segments(stx_compute={'exclude_hosts': ['compute-0']})
+        base_actions = self._update(self._update_hook())
+        self.dbapi.helm_override_get.assert_called_once()
+        # The update check is handled here, as for apply and remove.
+        base_actions.assert_not_called()
+
+    def test_update_check_of_the_new_app_is_not_this_one(self):
+        """The conductor's TO_APP check runs before overrides are copied."""
+        self.overrides = {'bootstrap': {'script': 'echo hi'}}
+        hook_info = self._update_hook(from_app=False)
+        hook_info[LifecycleConstants.EXTRA][LifecycleConstants.TO_APP] = True
+        self._update(hook_info, conductor=False)
+        self.dbapi.helm_override_get.assert_not_called()
+
+    def test_apply_still_skips_a_disabled_chart(self):
+        self.chart_enabled.return_value = False
+        self.overrides = {'bootstrap': {'script': 'echo hi'}}
+        self._check()
+        self.dbapi.helm_override_get.assert_not_called()

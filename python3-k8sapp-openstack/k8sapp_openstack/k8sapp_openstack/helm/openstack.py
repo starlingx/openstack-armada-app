@@ -995,6 +995,11 @@ class OpenstackBaseHelm(FluxCDBaseHelm):
             override_name=app_constants.OVERRIDE_STORAGE_BACKENDS)
         return [b for b in priority_list if available_backends.get(b)]
 
+    @staticmethod
+    def _supports_multipath(protocols):
+        """Return whether any of the selected storage protocols supports multipath."""
+        return not app_constants.MULTIPATH_PROTOCOLS.isdisjoint(protocols)
+
     def _get_protocol_pod_config(self, active_protocols: set) -> dict:
         """Compute merged pod security settings from active storage protocols.
 

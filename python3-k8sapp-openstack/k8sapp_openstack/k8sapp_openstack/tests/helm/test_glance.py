@@ -337,6 +337,7 @@ class GlanceGetOverrideTest(GlanceHelmTestCase,
                 cnamespace=common.HELM_NS_OPENSTACK)
             self.assertIn('pod', overrides)
             self.assertNotIn('useHostNetwork', overrides['pod'])
+            self.assertNotIn('cinder_use_multipath', overrides['conf']['glance']['cinder'])
             # Privileged is required for the Cinder store even on
             # a non-SAN (here rbd) default backend.
             self.assertIn('security_context', overrides['pod'])
@@ -355,14 +356,13 @@ class GlanceGetOverrideTest(GlanceHelmTestCase,
     )
     @mock.patch('k8sapp_openstack.helm.glance.get_storage_backends_priority_list')
     @mock.patch('k8sapp_openstack.utils.is_openstack_https_ready', return_value=False)
-    @mock.patch('k8sapp_openstack.helm.glance.get_backend_protocol', return_value='iscsi')
-    def test_glance_cinder_iscsi_hostnetwork_enabled(self, mock_protocol, mock_https, mock_priority, *_):
+    def test_glance_cinder_iscsi_hostnetwork_enabled(self, mock_https, mock_priority, *_):
         """
         Tests that hostNetwork is enabled when Glance uses Cinder with iSCSI backend.
         """
-        mock_priority.side_effect = [
-            [app_constants.GLANCE_BACKEND_CINDER],
-            [app_constants.NETAPP_ISCSI_BACKEND_NAME]
+        mock_priority.return_value = [
+            app_constants.NETAPP_ISCSI_BACKEND_NAME,
+            app_constants.NETAPP_FC_BACKEND_NAME
         ]
         with mock.patch(
             'k8sapp_openstack.helm.glance.get_available_volume_backends',
@@ -380,6 +380,50 @@ class GlanceGetOverrideTest(GlanceHelmTestCase,
             self.assertIn('useHostNetwork', overrides['pod'])
             self.assertEqual(overrides['pod']['useHostNetwork']['api'], True)
             self.assertIn('security_context', overrides['pod'])
+            self.assertIs(overrides['conf']['glance']['cinder']['cinder_use_multipath'], True)
+
+    @mock.patch(
+        'k8sapp_openstack.helm.glance._get_value_from_application',
+        return_value=[app_constants.GLANCE_BACKEND_CINDER]
+    )
+    @mock.patch(
+        'k8sapp_openstack.helm.glance.get_storage_backends_priority_list',
+        return_value=[app_constants.NETAPP_FC_BACKEND_NAME]
+    )
+    @mock.patch(
+        'k8sapp_openstack.helm.glance.get_available_volume_backends',
+        return_value={app_constants.NETAPP_FC_BACKEND_NAME: 'netapp-fc-sc'}
+    )
+    @mock.patch('k8sapp_openstack.utils.is_openstack_https_ready', return_value=False)
+    def test_glance_cinder_netapp_fc_multipath(self, *_):
+        """Enable multipath when the Cinder store defaults to NetApp FC."""
+        overrides = self.operator.get_helm_chart_overrides(
+            app_constants.HELM_CHART_GLANCE,
+            cnamespace=common.HELM_NS_OPENSTACK)
+        self.assertIs(overrides['conf']['glance']['cinder']['cinder_use_multipath'], True)
+
+    @mock.patch(
+        'k8sapp_openstack.helm.glance._get_value_from_application',
+        return_value=[app_constants.GLANCE_BACKEND_CINDER]
+    )
+    @mock.patch('k8sapp_openstack.helm.glance.get_storage_backends_priority_list',
+                return_value=['external-san', app_constants.NETAPP_FC_BACKEND_NAME])
+    @mock.patch('k8sapp_openstack.helm.glance.get_available_volume_backends',
+                return_value={'external-san': '', app_constants.NETAPP_FC_BACKEND_NAME: 'fc-sc'})
+    @mock.patch('k8sapp_openstack.utils.is_openstack_https_ready', return_value=False)
+    @mock.patch('k8sapp_openstack.utils.get_backends_conf')
+    def test_glance_cinder_esb_multipath(self, mock_conf, *_):
+        """Resolve the external backend protocol even without a storage class."""
+        for protocol in ('fcp', 'iscsi', 'nfs', None):
+            mock_conf.return_value = {'external-san': {'protocol': protocol}}
+            overrides = self.operator.get_helm_chart_overrides(
+                app_constants.HELM_CHART_GLANCE,
+                cnamespace=common.HELM_NS_OPENSTACK)
+            cinder = overrides['conf']['glance']['cinder']
+            if protocol in ('fcp', 'iscsi'):
+                self.assertIs(cinder['cinder_use_multipath'], True, protocol)
+            else:
+                self.assertNotIn('cinder_use_multipath', cinder, protocol)
 
 
 class GlancePodOverridesESBTest(GlanceHelmTestCase,

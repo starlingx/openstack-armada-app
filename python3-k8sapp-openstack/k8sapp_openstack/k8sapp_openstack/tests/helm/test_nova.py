@@ -628,6 +628,13 @@ class TestEnableMultipath(testtools.TestCase):
     def _make_helm(self):
         return nova.NovaHelm(None)
 
+    @mock.patch('k8sapp_openstack.helm.nova.get_backends_conf', return_value={})
+    @mock.patch('k8sapp_openstack.helm.nova.check_netapp_backends',
+                return_value={'netapp-nfs': True, 'netapp-iscsi': False, 'netapp-fc': False})
+    def test_only_netapp_nfs_enabled(self, *_):
+        """Disabled SAN backends must not enable multipath for NFS."""
+        self.assertFalse(self._make_helm()._enable_multipath())
+
     # ------------------------------------------------------------------
     # ESB-first cases
     # ------------------------------------------------------------------

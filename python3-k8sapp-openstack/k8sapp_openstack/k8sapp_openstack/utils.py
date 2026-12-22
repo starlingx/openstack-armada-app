@@ -104,9 +104,12 @@ def _get_value_from_application(default_value, chart_name, override_name):
     return value
 
 
-def get_user_override(chart_name, override_name):
+def get_user_override(chart_name, override_name, app_id=None):
     """Look up a dotted key in the stored user overrides of a chart.
 
+    :param app_id: sysinv id of the app whose overrides are read. Defaults to
+        the OpenStack app found by name; pass it when two versions of the app
+        exist, e.g. during an application-update.
     :returns: (found, value). Unlike _get_value_from_application, a key set
         to null is found: Helm removes such a key from the final values.
     """
@@ -114,9 +117,10 @@ def get_user_override(chart_name, override_name):
     if db is None:
         return False, None
 
-    app = find_openstack_app(db)
+    if app_id is None:
+        app_id = find_openstack_app(db).id
     override = db.helm_override_get(
-        app_id=app.id,
+        app_id=app_id,
         name=chart_name,
         namespace=app_constants.HELM_NS_OPENSTACK,
     )
@@ -2725,7 +2729,8 @@ def check_and_create_rook_ceph_snapshot_class(snapshot_class: str, path: str):
                       f"class {snapshot_class}: {e}")
 
 
-def create_pvc_snapshot(snapshot_name: str, pvc_name: str, snapshot_class: str, path: str = "/tmp"):
+def create_pvc_snapshot(snapshot_name: str, pvc_name: str, snapshot_class: str,
+                        path: str = "/tmp", annotations: dict = None) -> bool:
     """
     Create a PVC snapshot
 
@@ -2734,6 +2739,11 @@ def create_pvc_snapshot(snapshot_name: str, pvc_name: str, snapshot_class: str, 
         pvc_name (str): PVC whose snapshot will be taken
         snapshot_class (str): Name of the snapshot class to be used
         path (str): Path to temporary files
+        annotations (dict): Optional annotations for the VolumeSnapshot
+
+    Returns:
+        bool: True if the snapshot was created, False otherwise (the error
+              is logged).
     """
 
     try:
@@ -2756,6 +2766,8 @@ def create_pvc_snapshot(snapshot_name: str, pvc_name: str, snapshot_class: str, 
                 },
             },
         }
+        if annotations:
+            snapshot_dict["metadata"]["annotations"] = dict(annotations)
 
         # Dumping config to json file
         filename = f"{path}/{pvc_name}-snapshot.json"
@@ -2774,12 +2786,48 @@ def create_pvc_snapshot(snapshot_name: str, pvc_name: str, snapshot_class: str, 
 
     except Exception as e:
         LOG.error(f"Unexpected error while creating PVC snapshot: {e}")
+        return False
+
+    return True
+
+
+def wait_for_snapshot_ready(snapshot_name: str, timeout: int) -> bool:
+    """
+    Wait until a PVC snapshot reports readyToUse
+
+    Params:
+        snapshot_name (str): Name of the snapshot
+        timeout (int): Seconds to wait
+
+    Returns:
+        bool: True if the snapshot is ready, False on timeout or error (the
+              error is logged).
+    """
+    cmd = [
+        "kubectl", "--kubeconfig", kubernetes.KUBERNETES_ADMIN_CONF,
+        "-n", app_constants.HELM_NS_OPENSTACK,
+        "wait", "--for=jsonpath={.status.readyToUse}=true",
+        f"volumesnapshots.snapshot.storage.k8s.io/{snapshot_name}",
+        f"--timeout={timeout}s"
+    ]
+    try:
+        # kubectl stops waiting after `timeout`; the process is killed only
+        # if it is still running after the extra margin (kubectl hung).
+        send_cmd_read_response(
+            cmd,
+            timeout=timeout + app_constants.KUBECTL_WAIT_TIMEOUT_MARGIN)
+    except Exception as e:
+        LOG.error(f"PVC snapshot '{snapshot_name}' is not ready to use "
+                  f"after {timeout}s: {e}")
+        return False
+    return True
 
 
 def restore_pvc_snapshot(snapshot_name: str,
                          pvc_name: str,
                          statefulset_name: str,
-                         path: str = "/tmp") -> "app_constants.RestoreResult":
+                         path: str = "/tmp", *,
+                         update_app_id) -> "app_constants.RestoreResult":
     """
     Restore a PVC snapshot, if possible
 
@@ -2788,33 +2836,57 @@ def restore_pvc_snapshot(snapshot_name: str,
     can be done once, after all PVCs have been restored, using the desired
     replica count (see scale_statefulset).
 
+    Only a snapshot taken by the update being recovered is restored: its
+    update-app-id annotation must match update_app_id. A snapshot left by an
+    earlier update, or taken by code that did not annotate it, would roll
+    MariaDB back to older data, so it is treated as not found.
+
     Params:
         snapshot_name (str): Name of the snapshot
         pvc_name (str): PVC whose snapshot was taken of
         statefulset_name (str): Name of the statefulset using the PVC
         path (str): Path to temporary files
+        update_app_id: sysinv app id of the update being recovered
 
     Returns:
-        RestoreResult: NOT_FOUND if no snapshot existed (StatefulSet left
-            untouched); RESTORED if the PVC was restored; or
+        RestoreResult: NOT_FOUND if no snapshot of this update existed
+            (StatefulSet left untouched); RESTORED if the PVC was restored; or
             FAILED_AFTER_SCALEDOWN if a snapshot existed and the StatefulSet
             was scaled to 0 but the restore then failed. The caller scales the
             StatefulSet back up for RESTORED and FAILED_AFTER_SCALEDOWN (both
             leave it at 0), and only skips the scale-up for NOT_FOUND.
     """
-    # First, check whether the snapshot exists. This is done before touching
-    # the StatefulSet so that a recover with no snapshots taken is a true
-    # no-op: NOT_FOUND means the StatefulSet was never scaled down.
+    # First, check whether the snapshot exists and belongs to this update.
+    # This is done before touching the StatefulSet so that a recover with no
+    # snapshots taken is a true no-op: NOT_FOUND means the StatefulSet was
+    # never scaled down.
     try:
         cmd = [
             "kubectl", "--kubeconfig", kubernetes.KUBERNETES_ADMIN_CONF,
             "-n", app_constants.HELM_NS_OPENSTACK,
-            "get", "volumesnapshots.snapshot.storage.k8s.io", snapshot_name
+            "get", "volumesnapshots.snapshot.storage.k8s.io", snapshot_name,
+            "-o", "json"
         ]
-        send_cmd_read_response(cmd)
+        snapshot = json.loads(send_cmd_read_response(cmd, log=False))
     except Exception as e:
         LOG.warning(f"No snapshot '{snapshot_name}' to restore ({e}); leaving "
                     f"StatefulSet '{statefulset_name}' untouched")
+        return app_constants.RestoreResult.NOT_FOUND
+
+    metadata = snapshot.get("metadata") or {}
+    annotations = metadata.get("annotations") or {}
+    taken_by = annotations.get(
+        app_constants.MARIADB_SNAPSHOT_UPDATE_APP_ID_ANNOTATION)
+    if taken_by != str(update_app_id):
+        taken_version = annotations.get(
+            app_constants.MARIADB_SNAPSHOT_UPDATE_APP_VERSION_ANNOTATION)
+        LOG.warning(
+            f"Snapshot '{snapshot_name}' was not taken by the update being "
+            f"recovered (app id {taken_by or 'not set'}, version "
+            f"{taken_version or 'not set'}, created "
+            f"{metadata.get('creationTimestamp')}; expected app id "
+            f"{update_app_id}); not restoring it and leaving StatefulSet "
+            f"'{statefulset_name}' untouched")
         return app_constants.RestoreResult.NOT_FOUND
 
     # The snapshot exists; from here on the StatefulSet is scaled to 0, so any
@@ -2914,13 +2986,25 @@ def scale_statefulset(statefulset_name: str, replicas: int):
                   f"{statefulset_name} to {replicas} replicas: {e}")
 
 
-def delete_snapshot(snapshot_name: str, *, ignore_not_found=False):
+def delete_snapshot(
+        snapshot_name: str, *, ignore_not_found=False,
+        timeout: int = app_constants.MARIADB_SNAPSHOT_READY_TIMEOUT) -> bool:
     """
-    Restore a PVC snapshot, if possible
+    Delete a PVC snapshot
+
+    kubectl waits until the snapshot object is gone, so a snapshot with the
+    same name can be created right after. The wait is limited to `timeout`
+    seconds: without --timeout, kubectl would wait up to 168h for a snapshot
+    whose finalizer is never removed (e.g. snapshot-controller down).
 
     Params:
         snapshot_name (str): Name of the snapshot to be removed
         ignore_not_found (bool): Whether to ignore not found. Default: False.
+        timeout (int): Seconds to wait for the snapshot to be gone (> 0).
+
+    Returns:
+        bool: True if the snapshot was deleted (or was not found, with
+              ignore_not_found), False otherwise (the error is logged).
     """
     cmd = [
         "kubectl", "--kubeconfig", kubernetes.KUBERNETES_ADMIN_CONF,
@@ -2931,12 +3015,20 @@ def delete_snapshot(snapshot_name: str, *, ignore_not_found=False):
     if ignore_not_found:
         cmd.append("--ignore-not-found")
 
-    cmd.extend(["volumesnapshots.snapshot.storage.k8s.io", snapshot_name])
+    cmd.extend([f"--timeout={timeout}s",
+                "volumesnapshots.snapshot.storage.k8s.io", snapshot_name])
 
     try:
-        send_cmd_read_response(cmd)
+        # kubectl stops waiting after `timeout`; the process is killed only
+        # if it is still running after the extra margin (kubectl hung).
+        send_cmd_read_response(
+            cmd,
+            timeout=timeout + app_constants.KUBECTL_WAIT_TIMEOUT_MARGIN)
     except Exception as e:
-        LOG.error(f"Unexpected error while deleting PVC snapshot: {e}")
+        LOG.error(f"Could not delete PVC snapshot '{snapshot_name}' "
+                  f"within {timeout}s: {e}")
+        return False
+    return True
 
 
 def delete_kubernetes_resource(resource_type, resource_name):

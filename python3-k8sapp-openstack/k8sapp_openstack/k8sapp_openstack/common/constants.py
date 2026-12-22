@@ -511,6 +511,12 @@ OPENSTACK_NETAPP_NAMESPACE = "trident"
 
 # Kubernetes
 POD_SELECTOR_RUNNING = "status.phase==Running"
+# Extra seconds the plugin gives a "kubectl wait --timeout=N" or
+# "kubectl delete --timeout=N" process before killing it (subprocess
+# timeout N + margin). kubectl normally ends by itself within N seconds and
+# reports why; the margin only matters when kubectl hangs (e.g. on an
+# unresponsive API server).
+KUBECTL_WAIT_TIMEOUT_MARGIN = 30
 
 # Vswitch type node labels
 OPENVSWITCH_LABEL = "openvswitch=enabled"
@@ -709,8 +715,9 @@ class RestoreResult(enum.Enum):
     """Outcome of restore_pvc_snapshot, so the caller can distinguish a
     no-op from a partial failure that left the StatefulSet scaled down.
 
-    NOT_FOUND: No snapshot existed. The StatefulSet was NOT scaled down and
-               must be left untouched.
+    NOT_FOUND: No snapshot taken by the update being recovered existed (none
+               at all, or one without its update-app-id annotation). The
+               StatefulSet was NOT scaled down and must be left untouched.
     RESTORED:  The PVC was restored from its snapshot successfully.
     FAILED_AFTER_SCALEDOWN: A snapshot existed and the StatefulSet was scaled
                to 0, but the restore failed afterwards. The StatefulSet is
@@ -720,3 +727,23 @@ class RestoreResult(enum.Enum):
     NOT_FOUND = "not_found"
     RESTORED = "restored"
     FAILED_AFTER_SCALEDOWN = "failed_after_scaledown"
+
+
+# MariaDB pre-update PVC snapshots. Each snapshot is annotated with the sysinv
+# app id (and version) of the update that took it, so a recovery only restores
+# the snapshots of the update it recovers from: every upload gets a new app id
+# and recovery destroys that app.
+MARIADB_SNAPSHOT_UPDATE_APP_ID_ANNOTATION = \
+    'stx-openstack.starlingx.io/update-app-id'
+MARIADB_SNAPSHOT_UPDATE_APP_VERSION_ANNOTATION = \
+    'stx-openstack.starlingx.io/update-app-version'
+# Seconds all pre-update snapshots of an update may take to become
+# readyToUse; 0 skips the wait. The same value also limits each delete of a
+# MariaDB snapshot (with 0, the deletes use this default, since they must
+# wait for the old snapshot to be gone). The operator can change it with
+# the mariadb user override below. The same default is written in
+# mariadb-static-overrides.yaml for reference only: the plugin does not read
+# static overrides.
+MARIADB_SNAPSHOT_READY_TIMEOUT = 300
+OVERRIDE_MARIADB_SNAPSHOT_READY_TIMEOUT = \
+    "storage_conf.pre_update_snapshot.ready_timeout"

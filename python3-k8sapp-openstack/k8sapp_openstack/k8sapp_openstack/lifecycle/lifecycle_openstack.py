@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import time
 
 from oslo_log import log as logging
 from sysinv.api.controllers.v1 import utils
@@ -283,6 +284,12 @@ class OpenstackAppLifecycleOperator(base.AppLifecycleOperator):
                 # Never fail an otherwise successful apply over cleanup.
                 LOG.error("Failed to prune the retained playbook version: %s",
                           e)
+            # post_apply deletes the pre-update MariaDB snapshots on an
+            # apply, but it never runs on an update, so a successful update
+            # left them behind. They are of no use once the update has
+            # succeeded. A failed delete is only logged: the next update
+            # replaces them before taking its own.
+            self._delete_maridb_pvc_snapshots_if_exists()
 
     def pre_remove(self, context, conductor_obj, hook_info):
         """Pre remove actions
@@ -1659,11 +1666,64 @@ class OpenstackAppLifecycleOperator(base.AppLifecycleOperator):
         """
         self._delete_cinder_helmrelease_for_chart_rename(app)
 
+    def _get_mariadb_snapshot_ready_timeout(self, app):
+        """Return the seconds the pre-update MariaDB snapshots may take to
+        become readyToUse.
+
+        Read from the mariadb user overrides of the app being applied by the
+        update (sysinv has already carried them over from the running app),
+        else MARIADB_SNAPSHOT_READY_TIMEOUT. A key set to null counts as not
+        set, as Helm removes it. 0 means do not wait.
+
+        :param app: AppOperator.Application object
+        :raises LifecycleSemanticCheckException: if the override is not a
+            whole number of seconds, 0 or more
+        """
+        key = app_constants.OVERRIDE_MARIADB_SNAPSHOT_READY_TIMEOUT
+        try:
+            found, timeout = app_utils.get_user_override(
+                app_constants.HELM_CHART_MARIADB, key, app_id=app.id)
+        except exception.HelmOverrideNotFound:
+            found, timeout = False, None
+        if not found or timeout is None:
+            return app_constants.MARIADB_SNAPSHOT_READY_TIMEOUT
+        # bool is a subclass of int, but YAML true/false is not a timeout.
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or \
+                timeout < 0:
+            raise exception.LifecycleSemanticCheckException(
+                f"Invalid mariadb user override {key}: {timeout!r}. Set a "
+                f"whole number of seconds, 0 or more (0 skips the wait), or "
+                f"remove it to use the default of "
+                f"{app_constants.MARIADB_SNAPSHOT_READY_TIMEOUT}s. The update "
+                f"stops before any snapshot or chart is changed.")
+        return timeout
+
     def _pre_update_backup_actions(self, app):
         """Perform pre update backup actions.
 
-        :param app: AppOperator.Application object
+        Takes a fresh snapshot of every mariadb-server PVC before the update
+        changes anything, so a recovery can restore the database as it was
+        when this update started:
 
+        1. Read the snapshot wait time
+           (storage_conf.pre_update_snapshot.ready_timeout), then resolve the
+           VolumeSnapshotClass of every PVC, so an invalid wait time or a
+           missing class fails the update before any snapshot is touched.
+        2. For every PVC, delete the snapshot an earlier update left behind
+           (the names are fixed) and create a new one annotated with this
+           update's sysinv app id and version. Recovery only restores
+           snapshots carrying the id of the update it recovers from.
+        3. Wait until every snapshot is readyToUse, against one deadline for
+           the whole set; the snapshots are created first so they are taken
+           in parallel. A wait time of 0 skips this step with a warning.
+
+        If any step fails, the snapshots this update created are deleted, so
+        the recovery finds none of its own and leaves MariaDB untouched
+        (nothing has been applied yet), and the update fails.
+
+        :param app: AppOperator.Application object
+        :raises LifecycleSemanticCheckException: if a snapshot cannot be
+            taken
         """
         # Create mariadb's PVC snapshots using a VolumeSnapshotClass that
         # matches the PVC's actual CSI backend, rather than assuming Ceph RBD.
@@ -1674,12 +1734,14 @@ class OpenstackAppLifecycleOperator(base.AppLifecycleOperator):
         # such as NetApp/Trident: the snapshot never becomes ready, which wedges
         # the PVC and blocks upgrade rollback. So the class is discovered from
         # the PVC's provisioner instead.
+        timeout = self._get_mariadb_snapshot_ready_timeout(app)
         nc = max(1, app_utils.get_num_provisioned_controllers())
         # Legacy Ceph behaviour: when the PVC is on the Rook Ceph RBD backend
         # but no VolumeSnapshotClass exists yet, create_pvc_snapshot()
         # auto-creates this one. Preserved unchanged for Rook Ceph deployments.
         CEPH_RBD_SNAPSHOT_CLASS_NAME = "rbd-snapshot"
 
+        snapshots = []
         for i in range(0, nc):
             pvc_name = f"mysql-data-mariadb-server-{i}"
             snapshot_name = f"snapshot-of-{pvc_name}"
@@ -1708,10 +1770,75 @@ class OpenstackAppLifecycleOperator(base.AppLifecycleOperator):
                         f"'{provisioner or 'unknown'}'). Configure a "
                         f"VolumeSnapshotClass whose driver matches this "
                         f"provisioner before upgrading.")
+            snapshots.append((pvc_name, snapshot_name, snapshot_class))
 
+        annotations = {
+            app_constants.MARIADB_SNAPSHOT_UPDATE_APP_ID_ANNOTATION:
+                str(app.id),
+            app_constants.MARIADB_SNAPSHOT_UPDATE_APP_VERSION_ANNOTATION:
+                str(app.version),
+        }
+        # The deletes share the wait time, but must always be limited: they
+        # wait for the old snapshot to be gone before the create.
+        delete_timeout = (timeout or
+                          app_constants.MARIADB_SNAPSHOT_READY_TIMEOUT)
+        created = []
+        error = None
+        for pvc_name, snapshot_name, snapshot_class in snapshots:
+            # The snapshot names are fixed, so remove the one an earlier
+            # update left behind; otherwise the create fails and only the
+            # old snapshot would be kept.
+            if not app_utils.delete_snapshot(snapshot_name,
+                                             ignore_not_found=True,
+                                             timeout=delete_timeout):
+                error = (f"could not delete the previous snapshot "
+                         f"'{snapshot_name}'")
+                break
             LOG.info(f"Trying to take a snapshot from PVC {pvc_name} using "
                      f"snapshot class '{snapshot_class}'")
-            app_utils.create_pvc_snapshot(snapshot_name, pvc_name, snapshot_class, path=app.inst_path)
+            if not app_utils.create_pvc_snapshot(
+                    snapshot_name, pvc_name, snapshot_class,
+                    path=app.inst_path, annotations=annotations):
+                # The snapshot may exist even though the call failed (e.g.
+                # the temporary file could not be removed), so delete it.
+                app_utils.delete_snapshot(snapshot_name,
+                                          ignore_not_found=True,
+                                          timeout=delete_timeout)
+                error = f"could not create snapshot '{snapshot_name}'"
+                break
+            created.append((pvc_name, snapshot_name))
+
+        if error is None and timeout == 0:
+            LOG.warning(
+                f"{app_constants.OVERRIDE_MARIADB_SNAPSHOT_READY_TIMEOUT} is "
+                f"0: not waiting for the pre-update MariaDB snapshots to be "
+                f"ready to use. A recovery of this update may restore from a "
+                f"snapshot that is not ready yet.")
+        elif error is None:
+            LOG.info(f"Waiting up to {timeout}s for the pre-update MariaDB "
+                     f"snapshots to be ready to use")
+            deadline = time.monotonic() + timeout
+            for pvc_name, snapshot_name in created:
+                remaining = max(1, int(deadline - time.monotonic()))
+                if not app_utils.wait_for_snapshot_ready(snapshot_name,
+                                                         remaining):
+                    error = (f"snapshot '{snapshot_name}' was not ready to "
+                             f"use within {timeout}s")
+                    break
+
+        if error is None:
+            return
+
+        # Leave no snapshot of this update behind, so the recovery restores
+        # nothing: the database has not been changed yet.
+        for _, snapshot_name in created:
+            app_utils.delete_snapshot(snapshot_name, ignore_not_found=True,
+                                      timeout=delete_timeout)
+        raise exception.LifecycleSemanticCheckException(
+            f"Cannot take the pre-update MariaDB snapshots: {error}. The "
+            f"update stops before any chart is updated; see sysinv.log for "
+            f"the kubectl error and check the snapshot backend of the "
+            f"mysql-data-mariadb-server PVCs before retrying.")
 
     @staticmethod
     def _is_failed_update_version(app, hook_info):
@@ -1894,7 +2021,9 @@ class OpenstackAppLifecycleOperator(base.AppLifecycleOperator):
         """Restore MariaDB from its PVC snapshots taken before the update.
 
         Restores each ``mysql-data-mariadb-server-<i>`` PVC from the snapshot
-        taken in ``_pre_update_backup_actions``. Both use the same
+        taken in ``_pre_update_backup_actions``. Only snapshots annotated with
+        the failed update's app id are restored; one left by another update
+        attempt counts as NOT_FOUND. Both use the same
         provisioned-controller count (get_num_provisioned_controllers, floored
         at 1), which is the value the MariaDB chart override uses for
         ``pod.replicas.server`` and therefore the number of server PVCs that
@@ -1925,9 +2054,11 @@ class OpenstackAppLifecycleOperator(base.AppLifecycleOperator):
             pvc_name = f"mysql-data-mariadb-server-{i}"
             snapshot_name = f"snapshot-of-{pvc_name}"
             LOG.info(f"Trying to restore a snapshot from PVC {pvc_name}")
+            # Only a snapshot this update took is restored (see
+            # _pre_update_backup_actions); app is the version that failed.
             result = app_utils.restore_pvc_snapshot(
                 snapshot_name, pvc_name, STATEFULSET_NAME,
-                path=app.inst_path)
+                path=app.inst_path, update_app_id=app.id)
             if result == app_constants.RestoreResult.RESTORED:
                 restored_any = True
             elif result == app_constants.RestoreResult.FAILED_AFTER_SCALEDOWN:

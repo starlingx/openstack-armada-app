@@ -1845,18 +1845,39 @@ class OpenstackAppLifecycleOperator(base.AppLifecycleOperator):
         if (recovered_mariadb_version is not None and
                 failed_mariadb_version is not None and
                 recovered_mariadb_version != failed_mariadb_version):
-            LOG.info(
-                "MariaDB chart version changed (failed update used "
-                f"{failed_mariadb_version}, recovering to "
-                f"{recovered_mariadb_version}); deleting the MariaDB "
-                "HelmRelease so the recovered version can be reinstalled "
-                "cleanly from the restored PVC snapshot."
-            )
-            app_utils.delete_kubernetes_resource(
-                resource_type='helmrelease',
-                resource_name=app_constants.FLUXCD_HELMRELEASE_MARIADB
-            )
-            mariadb_deleted = True
+            # Decide from the MariaDB HelmRelease that exists in the cluster:
+            # only a release that does not already target the recovered
+            # chart version needs to be deleted and reinstalled.
+            mariadb_release = app_utils.get_helmrelease_info(
+                app_constants.FLUXCD_HELMRELEASE_MARIADB)
+            if mariadb_release is None:
+                LOG.warning(
+                    "MariaDB HelmRelease not found or could not be "
+                    "retrieved; skipping MariaDB HelmRelease deletion "
+                    "during recovery."
+                )
+            elif mariadb_release["version"] == recovered_mariadb_version:
+                LOG.info(
+                    "MariaDB HelmRelease already targets version "
+                    f"{recovered_mariadb_version} (state: "
+                    f"{mariadb_release['state']}); skipping MariaDB "
+                    "HelmRelease deletion during recovery."
+                )
+            else:
+                LOG.info(
+                    "MariaDB chart version changed (HelmRelease targets "
+                    f"version {mariadb_release['version']}, state: "
+                    f"{mariadb_release['state']}; failed update used "
+                    f"{failed_mariadb_version}, recovering to "
+                    f"{recovered_mariadb_version}); deleting the MariaDB "
+                    "HelmRelease so the recovered version can be reinstalled "
+                    "cleanly from the restored PVC snapshot."
+                )
+                app_utils.delete_kubernetes_resource(
+                    resource_type='helmrelease',
+                    resource_name=app_constants.FLUXCD_HELMRELEASE_MARIADB
+                )
+                mariadb_deleted = True
         else:
             LOG.info(
                 "MariaDB chart version unchanged "

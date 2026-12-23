@@ -5885,7 +5885,7 @@ class RemoveCleanupTest(dbbase.ControllerHostTestCase):
         super(RemoveCleanupTest, self).setUp()
 
     @staticmethod
-    def _hr(name, ready):
+    def _hr(name, ready, spec_version=None):
         """Build a HelmRelease custom-resource dict with a Ready condition."""
         cr = {"metadata": {"name": name},
               "spec": {"releaseName": "osh-openstack-" + name},
@@ -5893,6 +5893,8 @@ class RemoveCleanupTest(dbbase.ControllerHostTestCase):
         if ready is not None:
             cr["status"]["conditions"].append(
                 {"type": "Ready", "status": ready})
+        if spec_version is not None:
+            cr["spec"]["chart"] = {"spec": {"version": spec_version}}
         return cr
 
     @staticmethod
@@ -5935,6 +5937,40 @@ class RemoveCleanupTest(dbbase.ControllerHostTestCase):
         mock_kube.return_value.list_namespaced_custom_resources.side_effect = \
             Exception("boom")
         self.assertEqual(app_utils.list_not_ready_helmreleases(), [])
+
+    # ---- get_helmrelease_info ----
+
+    @mock.patch('k8sapp_openstack.utils.kubernetes.KubeOperator')
+    def test_get_helmrelease_info_uses_applied_version(self, mock_kube):
+        """The version is the one requested in the HelmRelease spec."""
+        get_cr = mock_kube.return_value.get_custom_resource
+        get_cr.return_value = self._hr(
+            "mariadb", "True", spec_version="2026.1.0")
+
+        result = app_utils.get_helmrelease_info("mariadb")
+
+        self.assertEqual(
+            result,
+            {"name": "mariadb", "version": "2026.1.0", "state": "True"})
+        get_cr.assert_called_once_with(
+            constants.FLUXCD_CRD_HELM_REL_GROUP,
+            constants.FLUXCD_CRD_HELM_REL_VERSION,
+            app_constants.HELM_NS_OPENSTACK,
+            constants.FLUXCD_CRD_HELM_REL_PLURAL,
+            "mariadb")
+
+    @mock.patch('k8sapp_openstack.utils.kubernetes.KubeOperator')
+    def test_get_helmrelease_info_not_found(self, mock_kube):
+        """A missing HelmRelease returns None."""
+        mock_kube.return_value.get_custom_resource.return_value = None
+        self.assertIsNone(app_utils.get_helmrelease_info("mariadb"))
+
+    @mock.patch('k8sapp_openstack.utils.kubernetes.KubeOperator')
+    def test_get_helmrelease_info_api_failure(self, mock_kube):
+        """An API failure returns None rather than raising."""
+        mock_kube.return_value.get_custom_resource.side_effect = \
+            Exception("boom")
+        self.assertIsNone(app_utils.get_helmrelease_info("mariadb"))
 
     # ---- uninstall_stuck_helmreleases ----
 

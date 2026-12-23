@@ -225,6 +225,7 @@ class OpenstackAppLifecycleOperatorTest(dbbase.BaseHostTestCase):
         )
         return app
 
+    @mock.patch('k8sapp_openstack.utils.get_helmrelease_info')
     @mock.patch('k8sapp_openstack.utils.force_app_reconciliation')
     @mock.patch('k8sapp_openstack.utils.delete_kubernetes_resource')
     @mock.patch('k8sapp_openstack.utils.get_mariadb_chart_version')
@@ -235,14 +236,21 @@ class OpenstackAppLifecycleOperatorTest(dbbase.BaseHostTestCase):
         mock_get_app_version_list,
         mock_get_mariadb_chart_version,
         mock_delete_kubernetes_resource,
-        mock_force_app_reconciliation
+        mock_force_app_reconciliation,
+        mock_get_helmrelease_info
     ):
-        """Chart version changed: MariaDB HelmRelease is deleted and excluded
-        from the forced reconciliation.
+        """Chart version changed and the existing MariaDB HelmRelease is not
+        at the recovered version: it is deleted and excluded from the forced
+        reconciliation.
         """
         mock_get_mariadb_chart_version.side_effect = (
             lambda name, version: self._MARIADB_CHART_VERSION_BY_APP[version]
         )
+        mock_get_helmrelease_info.return_value = {
+            'name': 'mariadb',
+            'version': self._MARIADB_CHART_VERSION_BY_APP['25.09-0'],
+            'state': 'True',
+        }
 
         app_op = mock.MagicMock()
         app = self._make_recovery_app()
@@ -251,6 +259,7 @@ class OpenstackAppLifecycleOperatorTest(dbbase.BaseHostTestCase):
 
         app_op._deregister_app_abort.assert_called_once_with(app.name)
         mock_get_app_version_list.assert_called_once()
+        mock_get_helmrelease_info.assert_called_once_with('mariadb')
         mock_delete_kubernetes_resource.assert_called_once_with(
             resource_type='helmrelease',
             resource_name='mariadb'
@@ -259,6 +268,80 @@ class OpenstackAppLifecycleOperatorTest(dbbase.BaseHostTestCase):
             app_op, app, exclude_charts=['mariadb']
         )
 
+    @mock.patch('k8sapp_openstack.utils.get_helmrelease_info')
+    @mock.patch('k8sapp_openstack.utils.force_app_reconciliation')
+    @mock.patch('k8sapp_openstack.utils.delete_kubernetes_resource')
+    @mock.patch('k8sapp_openstack.utils.get_mariadb_chart_version')
+    @mock.patch('k8sapp_openstack.utils.get_app_version_list',
+                return_value=['25.03-0', '25.09-0'])
+    def test__recover_app_resources_failed_update_release_at_recovered_version(
+        self,
+        mock_get_app_version_list,
+        mock_get_mariadb_chart_version,
+        mock_delete_kubernetes_resource,
+        mock_force_app_reconciliation,
+        mock_get_helmrelease_info
+    ):
+        """Chart version changed, but the existing MariaDB HelmRelease is
+        already at the recovered version (even if not Ready): it is not
+        deleted and is still part of the forced reconciliation.
+        """
+        mock_get_mariadb_chart_version.side_effect = (
+            lambda name, version: self._MARIADB_CHART_VERSION_BY_APP[version]
+        )
+        mock_get_helmrelease_info.return_value = {
+            'name': 'mariadb',
+            'version': self._MARIADB_CHART_VERSION_BY_APP['25.03-0'],
+            'state': 'False',
+        }
+
+        app_op = mock.MagicMock()
+        app = self._make_recovery_app()
+
+        self.lifecycle._recover_app_resources_failed_update(app_op, app)
+
+        mock_get_helmrelease_info.assert_called_once_with('mariadb')
+        mock_delete_kubernetes_resource.assert_not_called()
+        mock_force_app_reconciliation.assert_called_once_with(
+            app_op, app, exclude_charts=None
+        )
+
+    @mock.patch('k8sapp_openstack.utils.get_helmrelease_info',
+                return_value=None)
+    @mock.patch('k8sapp_openstack.utils.force_app_reconciliation')
+    @mock.patch('k8sapp_openstack.utils.delete_kubernetes_resource')
+    @mock.patch('k8sapp_openstack.utils.get_mariadb_chart_version')
+    @mock.patch('k8sapp_openstack.utils.get_app_version_list',
+                return_value=['25.03-0', '25.09-0'])
+    def test__recover_app_resources_failed_update_release_not_retrieved(
+        self,
+        mock_get_app_version_list,
+        mock_get_mariadb_chart_version,
+        mock_delete_kubernetes_resource,
+        mock_force_app_reconciliation,
+        mock_get_helmrelease_info
+    ):
+        """Chart version changed, but the MariaDB HelmRelease does not exist
+        or could not be retrieved: nothing is deleted.
+        """
+        mock_get_mariadb_chart_version.side_effect = (
+            lambda name, version: self._MARIADB_CHART_VERSION_BY_APP[version]
+        )
+
+        app_op = mock.MagicMock()
+        app = self._make_recovery_app()
+
+        with mock.patch.object(lifecycle_openstack.LOG, 'warning') as mock_warn:
+            self.lifecycle._recover_app_resources_failed_update(app_op, app)
+
+        mock_get_helmrelease_info.assert_called_once_with('mariadb')
+        mock_warn.assert_called_once()
+        mock_delete_kubernetes_resource.assert_not_called()
+        mock_force_app_reconciliation.assert_called_once_with(
+            app_op, app, exclude_charts=None
+        )
+
+    @mock.patch('k8sapp_openstack.utils.get_helmrelease_info')
     @mock.patch('k8sapp_openstack.utils.force_app_reconciliation')
     @mock.patch('k8sapp_openstack.utils.delete_kubernetes_resource')
     @mock.patch('k8sapp_openstack.utils.get_mariadb_chart_version')
@@ -269,9 +352,12 @@ class OpenstackAppLifecycleOperatorTest(dbbase.BaseHostTestCase):
         mock_get_app_version_list,
         mock_get_mariadb_chart_version,
         mock_delete_kubernetes_resource,
-        mock_force_app_reconciliation
+        mock_force_app_reconciliation,
+        mock_get_helmrelease_info
     ):
-        """Chart version unchanged: MariaDB HelmRelease is not deleted."""
+        """Chart version unchanged: MariaDB HelmRelease is not looked up nor
+        deleted.
+        """
         mock_get_mariadb_chart_version.return_value = '2025.1.0'
 
         app_op = mock.MagicMock()
@@ -281,11 +367,13 @@ class OpenstackAppLifecycleOperatorTest(dbbase.BaseHostTestCase):
 
         app_op._deregister_app_abort.assert_called_once_with(app.name)
         mock_get_app_version_list.assert_called_once()
+        mock_get_helmrelease_info.assert_not_called()
         mock_delete_kubernetes_resource.assert_not_called()
         mock_force_app_reconciliation.assert_called_once_with(
             app_op, app, exclude_charts=None
         )
 
+    @mock.patch('k8sapp_openstack.utils.get_helmrelease_info')
     @mock.patch('k8sapp_openstack.utils.force_app_reconciliation')
     @mock.patch('k8sapp_openstack.utils.delete_kubernetes_resource')
     @mock.patch('k8sapp_openstack.utils.get_mariadb_chart_version')
@@ -296,9 +384,12 @@ class OpenstackAppLifecycleOperatorTest(dbbase.BaseHostTestCase):
         mock_get_app_version_list,
         mock_get_mariadb_chart_version,
         mock_delete_kubernetes_resource,
-        mock_force_app_reconciliation
+        mock_force_app_reconciliation,
+        mock_get_helmrelease_info
     ):
-        """Chart version undeterminable: MariaDB HelmRelease is not deleted."""
+        """Chart version undeterminable: MariaDB HelmRelease is not looked up
+        nor deleted.
+        """
         mock_get_mariadb_chart_version.side_effect = (
             lambda name, version: None if version == '25.03-0' else '2025.1.0'
         )
@@ -308,6 +399,7 @@ class OpenstackAppLifecycleOperatorTest(dbbase.BaseHostTestCase):
 
         self.lifecycle._recover_app_resources_failed_update(app_op, app)
 
+        mock_get_helmrelease_info.assert_not_called()
         mock_delete_kubernetes_resource.assert_not_called()
         mock_force_app_reconciliation.assert_called_once_with(
             app_op, app, exclude_charts=None

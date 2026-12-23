@@ -2170,6 +2170,51 @@ def list_not_ready_helmreleases(namespace=app_constants.HELM_NS_OPENSTACK):
     return not_ready
 
 
+def get_helmrelease_info(name, namespace=app_constants.HELM_NS_OPENSTACK):
+    """Get the current chart version and state of a single HelmRelease.
+
+    Args:
+        name (str): HelmRelease CR name.
+        namespace (str): namespace of the HelmRelease.
+
+    Returns:
+        dict or None: ``None`` if the HelmRelease does not exist or could not
+            be retrieved (the API error is logged). Otherwise a dict with:
+
+            - ``name``: the HelmRelease CR name.
+            - ``version``: the chart version the HelmRelease currently
+              requests, spec.chart.spec.version. None if it is not set.
+              Only the spec is considered: status.history can hold older
+              or in-flight versions while the release is being updated.
+            - ``state``: the status of the Ready condition ("True", "False"
+              or "Unknown"), or None when the release has no Ready condition.
+    """
+    kube = kubernetes.KubeOperator()
+    try:
+        release = kube.get_custom_resource(
+            constants.FLUXCD_CRD_HELM_REL_GROUP,
+            constants.FLUXCD_CRD_HELM_REL_VERSION,
+            namespace,
+            constants.FLUXCD_CRD_HELM_REL_PLURAL,
+            name)
+    except Exception as e:
+        LOG.error(f"Unexpected error while getting helmrelease "
+                  f"{namespace}/{name}: {e}")
+        return None
+
+    if not release:
+        return None
+
+    version = ((release.get("spec") or {}).get("chart") or {}).get(
+        "spec", {}).get("version")
+
+    status = release.get("status") or {}
+    state = next((c.get("status") for c in status.get("conditions") or []
+                  if c.get("type") == "Ready"), None)
+
+    return {"name": name, "version": version, "state": state}
+
+
 def _clear_helmrelease_finalizer(kube, namespace, name):
     """Last-resort: blank the fluxcd finalizer on a HelmRelease CR.
 

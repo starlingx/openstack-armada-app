@@ -752,9 +752,13 @@ class OpenstackAppLifecycleOperatorTest(dbbase.BaseHostTestCase):
 
         mock_app_utils.get_num_provisioned_controllers.return_value = \
             number_of_controllers
+        mock_app_utils.get_user_override.return_value = (False, None)
         mock_get_provisioner.return_value = \
             app_constants.NETAPP_STORAGECLASS_PROVISIONER
         mock_get_snapshot_class.return_value = NETAPP_SNAPSHOT_CLASS_NAME
+        mock_app_utils.delete_snapshot.return_value = True
+        mock_app_utils.create_pvc_snapshot.return_value = True
+        mock_app_utils.wait_for_snapshot_ready.return_value = True
 
         calls = []
         for i in range(0, number_of_controllers):
@@ -762,7 +766,8 @@ class OpenstackAppLifecycleOperatorTest(dbbase.BaseHostTestCase):
             snapshot_name = f"{SNAPSHOT_NAME_PREFIX}-{pvc_name}"
             calls.append(mock.call(snapshot_name, pvc_name,
                                    NETAPP_SNAPSHOT_CLASS_NAME,
-                                   path=app.inst_path))
+                                   path=app.inst_path,
+                                   annotations=mock.ANY))
 
         self.lifecycle._pre_update_backup_actions(app)
 
@@ -791,16 +796,21 @@ class OpenstackAppLifecycleOperatorTest(dbbase.BaseHostTestCase):
 
         mock_app_utils.get_num_provisioned_controllers.return_value = \
             number_of_controllers
+        mock_app_utils.get_user_override.return_value = (False, None)
         mock_get_provisioner.return_value = app_constants.CEPH_ROOK_RBD_DRIVER
         # No existing VolumeSnapshotClass matches the Rook Ceph driver.
         mock_get_snapshot_class.return_value = ""
+        mock_app_utils.delete_snapshot.return_value = True
+        mock_app_utils.create_pvc_snapshot.return_value = True
+        mock_app_utils.wait_for_snapshot_ready.return_value = True
 
         calls = []
         for i in range(0, number_of_controllers):
             pvc_name = f"{PVC_PREFIX}-{i}"
             snapshot_name = f"{SNAPSHOT_NAME_PREFIX}-{pvc_name}"
             calls.append(mock.call(snapshot_name, pvc_name,
-                                   SNAPSHOT_CLASS_NAME, path=app.inst_path))
+                                   SNAPSHOT_CLASS_NAME, path=app.inst_path,
+                                   annotations=mock.ANY))
 
         self.lifecycle._pre_update_backup_actions(app)
 
@@ -822,6 +832,7 @@ class OpenstackAppLifecycleOperatorTest(dbbase.BaseHostTestCase):
         app = mock.Mock(inst_path='test_path')
 
         mock_app_utils.get_num_provisioned_controllers.return_value = 1
+        mock_app_utils.get_user_override.return_value = (False, None)
         mock_get_provisioner.return_value = \
             app_constants.NETAPP_STORAGECLASS_PROVISIONER
         mock_get_snapshot_class.return_value = ""
@@ -831,6 +842,324 @@ class OpenstackAppLifecycleOperatorTest(dbbase.BaseHostTestCase):
             self.lifecycle._pre_update_backup_actions,
             app)
 
+        mock_app_utils.create_pvc_snapshot.assert_not_called()
+
+    def _backup_app(self, app_id=7, version='2.0-0'):
+        app = mock.Mock(inst_path='test_path', id=app_id, version=version)
+        return app
+
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack'
+                '.get_snapshot_class_for_provisioner',
+                return_value='rbd-snapshot')
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack'
+                '.get_pvc_provisioner')
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack.app_utils')
+    def test__pre_update_backup_actions_fresh_annotated_parallel(
+            self, mock_app_utils, *_):
+        """Each snapshot left by an earlier update is deleted before its new
+        one is created; the new ones carry this update's app id and version;
+        all are created before any wait, and the waits share one deadline."""
+        app = self._backup_app()
+        mock_app_utils.get_num_provisioned_controllers.return_value = 2
+        mock_app_utils.get_user_override.return_value = (False, None)
+        mock_app_utils.delete_snapshot.return_value = True
+        mock_app_utils.create_pvc_snapshot.return_value = True
+        mock_app_utils.wait_for_snapshot_ready.return_value = True
+        annotations = {
+            app_constants.MARIADB_SNAPSHOT_UPDATE_APP_ID_ANNOTATION: '7',
+            app_constants.MARIADB_SNAPSHOT_UPDATE_APP_VERSION_ANNOTATION:
+                '2.0-0',
+        }
+
+        self.lifecycle._pre_update_backup_actions(app)
+
+        steps = [c for c in mock_app_utils.mock_calls
+                 if c[0] in ('delete_snapshot', 'create_pvc_snapshot',
+                             'wait_for_snapshot_ready')]
+        self.assertEqual([c[0] for c in steps], [
+            'delete_snapshot', 'create_pvc_snapshot',
+            'delete_snapshot', 'create_pvc_snapshot',
+            'wait_for_snapshot_ready', 'wait_for_snapshot_ready'])
+        for i in (0, 1):
+            pvc = f'mysql-data-mariadb-server-{i}'
+            self.assertEqual(steps[2 * i], mock.call.delete_snapshot(
+                f'snapshot-of-{pvc}', ignore_not_found=True,
+                timeout=app_constants.MARIADB_SNAPSHOT_READY_TIMEOUT))
+            self.assertEqual(steps[2 * i + 1], mock.call.create_pvc_snapshot(
+                f'snapshot-of-{pvc}', pvc, 'rbd-snapshot',
+                path='test_path', annotations=annotations))
+        for wait in steps[4:]:
+            self.assertLessEqual(wait[1][1],
+                                 app_constants.MARIADB_SNAPSHOT_READY_TIMEOUT)
+
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack'
+                '.get_snapshot_class_for_provisioner',
+                return_value='rbd-snapshot')
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack'
+                '.get_pvc_provisioner')
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack.app_utils')
+    def test__pre_update_backup_actions_old_snapshot_not_deleted_fails(
+            self, mock_app_utils, *_):
+        """If the old snapshot cannot be deleted the update fails before
+        any new snapshot is created (the CGTS case kept the old one)."""
+        app = self._backup_app()
+        mock_app_utils.get_num_provisioned_controllers.return_value = 1
+        mock_app_utils.get_user_override.return_value = (False, None)
+        mock_app_utils.delete_snapshot.return_value = False
+
+        err = self.assertRaises(
+            exception.LifecycleSemanticCheckException,
+            self.lifecycle._pre_update_backup_actions, app)
+
+        self.assertIn("could not delete the previous snapshot "
+                      "'snapshot-of-mysql-data-mariadb-server-0'", str(err))
+        mock_app_utils.create_pvc_snapshot.assert_not_called()
+        mock_app_utils.wait_for_snapshot_ready.assert_not_called()
+
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack'
+                '.get_snapshot_class_for_provisioner',
+                return_value='rbd-snapshot')
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack'
+                '.get_pvc_provisioner')
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack.app_utils')
+    def test__pre_update_backup_actions_create_failure_cleans_up(
+            self, mock_app_utils, *_):
+        """server-1's create fails: whatever the failed create left of
+        server-1's snapshot and server-0's new snapshot are deleted before
+        raising, so the recovery restores nothing."""
+        app = self._backup_app()
+        mock_app_utils.get_num_provisioned_controllers.return_value = 2
+        mock_app_utils.get_user_override.return_value = (False, None)
+        mock_app_utils.delete_snapshot.return_value = True
+        mock_app_utils.create_pvc_snapshot.side_effect = [True, False]
+
+        err = self.assertRaises(
+            exception.LifecycleSemanticCheckException,
+            self.lifecycle._pre_update_backup_actions, app)
+
+        self.assertIn("could not create snapshot "
+                      "'snapshot-of-mysql-data-mariadb-server-1'", str(err))
+        mock_app_utils.wait_for_snapshot_ready.assert_not_called()
+        self.assertEqual(
+            mock_app_utils.delete_snapshot.call_args_list[-2:],
+            [mock.call('snapshot-of-mysql-data-mariadb-server-1',
+                       ignore_not_found=True,
+                       timeout=app_constants.MARIADB_SNAPSHOT_READY_TIMEOUT),
+             mock.call('snapshot-of-mysql-data-mariadb-server-0',
+                       ignore_not_found=True,
+                       timeout=app_constants.MARIADB_SNAPSHOT_READY_TIMEOUT)])
+        # Two deletes before the creates, then the clean-up of server-1's
+        # failed create and of server-0.
+        self.assertEqual(mock_app_utils.delete_snapshot.call_count, 4)
+
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack'
+                '.get_snapshot_class_for_provisioner',
+                return_value='rbd-snapshot')
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack'
+                '.get_pvc_provisioner')
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack.app_utils')
+    def test__pre_update_backup_actions_not_ready_cleans_up(
+            self, mock_app_utils, *_):
+        """server-1's snapshot is not ready in time: both new snapshots are
+        deleted and the update fails."""
+        app = self._backup_app()
+        mock_app_utils.get_num_provisioned_controllers.return_value = 2
+        mock_app_utils.get_user_override.return_value = (False, None)
+        mock_app_utils.delete_snapshot.return_value = True
+        mock_app_utils.create_pvc_snapshot.return_value = True
+        mock_app_utils.wait_for_snapshot_ready.side_effect = [True, False]
+
+        err = self.assertRaises(
+            exception.LifecycleSemanticCheckException,
+            self.lifecycle._pre_update_backup_actions, app)
+
+        self.assertIn("'snapshot-of-mysql-data-mariadb-server-1' was not "
+                      "ready to use", str(err))
+        self.assertEqual(
+            mock_app_utils.delete_snapshot.call_args_list[-2:],
+            [mock.call('snapshot-of-mysql-data-mariadb-server-0',
+                       ignore_not_found=True,
+                       timeout=app_constants.MARIADB_SNAPSHOT_READY_TIMEOUT),
+             mock.call('snapshot-of-mysql-data-mariadb-server-1',
+                       ignore_not_found=True,
+                       timeout=app_constants.MARIADB_SNAPSHOT_READY_TIMEOUT)])
+
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack'
+                '.get_snapshot_class_for_provisioner')
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack'
+                '.get_pvc_provisioner')
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack.app_utils')
+    def test__pre_update_backup_actions_class_checked_before_any_change(
+            self, mock_app_utils, mock_get_provisioner,
+            mock_get_snapshot_class):
+        """A missing class on server-1 fails the update before server-0's
+        old snapshot is deleted or a new one created."""
+        app = self._backup_app()
+        mock_app_utils.get_num_provisioned_controllers.return_value = 2
+        mock_app_utils.get_user_override.return_value = (False, None)
+        mock_get_provisioner.return_value = \
+            app_constants.NETAPP_STORAGECLASS_PROVISIONER
+        mock_get_snapshot_class.side_effect = ['csi-snapclass', '']
+
+        self.assertRaises(exception.LifecycleSemanticCheckException,
+                          self.lifecycle._pre_update_backup_actions, app)
+
+        mock_app_utils.delete_snapshot.assert_not_called()
+        mock_app_utils.create_pvc_snapshot.assert_not_called()
+
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack.app_utils')
+    def test__get_mariadb_snapshot_ready_timeout_default(
+            self, mock_app_utils):
+        """No override, a null one or no override row: the default."""
+        app = self._backup_app()
+        mock_app_utils.get_user_override.side_effect = [
+            (False, None), (True, None),
+            exception.HelmOverrideNotFound(name='mariadb', namespace='openstack')]
+
+        for _ in range(3):
+            self.assertEqual(
+                app_constants.MARIADB_SNAPSHOT_READY_TIMEOUT,
+                self.lifecycle._get_mariadb_snapshot_ready_timeout(app))
+
+        mock_app_utils.get_user_override.assert_called_with(
+            app_constants.HELM_CHART_MARIADB,
+            app_constants.OVERRIDE_MARIADB_SNAPSHOT_READY_TIMEOUT, app_id=7)
+
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack.app_utils')
+    def test__get_mariadb_snapshot_ready_timeout_user_override(
+            self, mock_app_utils):
+        """A user override of 0 or more seconds is used as is."""
+        app = self._backup_app()
+        for value in (0, 1, 600):
+            mock_app_utils.get_user_override.return_value = (True, value)
+            self.assertEqual(
+                value,
+                self.lifecycle._get_mariadb_snapshot_ready_timeout(app))
+
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack.app_utils')
+    def test__get_mariadb_snapshot_ready_timeout_invalid_raises(
+            self, mock_app_utils):
+        """A negative, non-integer or boolean override fails the update."""
+        app = self._backup_app()
+        for value in (-1, '300', 1.5, True, False, [300]):
+            mock_app_utils.get_user_override.return_value = (True, value)
+            err = self.assertRaises(
+                exception.LifecycleSemanticCheckException,
+                self.lifecycle._get_mariadb_snapshot_ready_timeout, app)
+            self.assertIn(
+                app_constants.OVERRIDE_MARIADB_SNAPSHOT_READY_TIMEOUT,
+                str(err))
+
+    def test_mariadb_snapshot_ready_timeout_matches_static_overrides(self):
+        """The plugin default matches mariadb-static-overrides.yaml.
+
+        The plugin never reads the static overrides, so both copies must be
+        kept in sync by hand. The manifests are not part of the package
+        source used for the Debian build, so the test is skipped there.
+        """
+        repo_root = os.path.abspath(os.path.join(
+            os.path.dirname(__file__), '..', '..', '..', '..', '..'))
+        static_file = os.path.join(
+            repo_root, 'stx-openstack-helm-fluxcd',
+            'stx-openstack-helm-fluxcd', 'manifests', 'mariadb',
+            'mariadb-static-overrides.yaml')
+        if not os.path.isfile(static_file):
+            self.skipTest('mariadb static overrides are not available in '
+                          'this source tree')
+        with open(static_file) as f:
+            values = yaml.safe_load(f)
+
+        value = values
+        for key in app_constants.OVERRIDE_MARIADB_SNAPSHOT_READY_TIMEOUT.split(
+                '.'):
+            value = value[key]
+        self.assertEqual(app_constants.MARIADB_SNAPSHOT_READY_TIMEOUT, value)
+
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack.LOG')
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack'
+                '.get_snapshot_class_for_provisioner',
+                return_value='rbd-snapshot')
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack'
+                '.get_pvc_provisioner')
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack.app_utils')
+    def test__pre_update_backup_actions_user_timeout(
+            self, mock_app_utils, mock_get_provisioner,
+            mock_get_snapshot_class, mock_log):
+        """A user override sets the shared deadline of the waits."""
+        app = self._backup_app()
+        mock_app_utils.get_user_override.return_value = (True, 600)
+        mock_app_utils.get_num_provisioned_controllers.return_value = 2
+        mock_app_utils.delete_snapshot.return_value = True
+        mock_app_utils.create_pvc_snapshot.return_value = True
+        mock_app_utils.wait_for_snapshot_ready.return_value = True
+
+        self.lifecycle._pre_update_backup_actions(app)
+
+        waits = mock_app_utils.wait_for_snapshot_ready.call_args_list
+        self.assertEqual(2, len(waits))
+        for wait in waits:
+            self.assertLessEqual(wait[0][1], 600)
+            self.assertGreater(wait[0][1],
+                               app_constants.MARIADB_SNAPSHOT_READY_TIMEOUT)
+        mock_log.info.assert_any_call(
+            "Waiting up to 600s for the pre-update MariaDB snapshots to be "
+            "ready to use")
+        mock_log.warning.assert_not_called()
+        # The deletes of the old snapshots share the same limit.
+        for delete in mock_app_utils.delete_snapshot.call_args_list:
+            self.assertEqual(600, delete[1]['timeout'])
+
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack.LOG')
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack'
+                '.get_snapshot_class_for_provisioner',
+                return_value='rbd-snapshot')
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack'
+                '.get_pvc_provisioner')
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack.app_utils')
+    def test__pre_update_backup_actions_zero_timeout_skips_wait(
+            self, mock_app_utils, mock_get_provisioner,
+            mock_get_snapshot_class, mock_log):
+        """0 takes the snapshots, skips the wait and logs a warning."""
+        app = self._backup_app()
+        mock_app_utils.get_user_override.return_value = (True, 0)
+        mock_app_utils.get_num_provisioned_controllers.return_value = 2
+        mock_app_utils.delete_snapshot.return_value = True
+        mock_app_utils.create_pvc_snapshot.return_value = True
+
+        self.lifecycle._pre_update_backup_actions(app)
+
+        self.assertEqual(2, mock_app_utils.create_pvc_snapshot.call_count)
+        mock_app_utils.wait_for_snapshot_ready.assert_not_called()
+        mock_log.warning.assert_called_once()
+        self.assertIn(app_constants.OVERRIDE_MARIADB_SNAPSHOT_READY_TIMEOUT,
+                      mock_log.warning.call_args[0][0])
+        # Only the deletes of the old snapshots, no clean-up. They still
+        # wait for the old snapshot to be gone, limited by the default.
+        self.assertEqual(2, mock_app_utils.delete_snapshot.call_count)
+        for delete in mock_app_utils.delete_snapshot.call_args_list:
+            self.assertEqual(app_constants.MARIADB_SNAPSHOT_READY_TIMEOUT,
+                             delete[1]['timeout'])
+
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack'
+                '.get_snapshot_class_for_provisioner')
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack'
+                '.get_pvc_provisioner')
+    @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack.app_utils')
+    def test__pre_update_backup_actions_invalid_timeout_before_any_change(
+            self, mock_app_utils, mock_get_provisioner,
+            mock_get_snapshot_class):
+        """An invalid wait time fails the update before any snapshot class
+        lookup, delete or create."""
+        app = self._backup_app()
+        mock_app_utils.get_user_override.return_value = (True, -1)
+        mock_app_utils.get_num_provisioned_controllers.return_value = 2
+
+        self.assertRaises(exception.LifecycleSemanticCheckException,
+                          self.lifecycle._pre_update_backup_actions, app)
+
+        mock_get_provisioner.assert_not_called()
+        mock_get_snapshot_class.assert_not_called()
+        mock_app_utils.delete_snapshot.assert_not_called()
         mock_app_utils.create_pvc_snapshot.assert_not_called()
 
     @mock.patch('k8sapp_openstack.lifecycle.lifecycle_openstack.app_utils')
@@ -849,7 +1178,7 @@ class OpenstackAppLifecycleOperatorTest(dbbase.BaseHostTestCase):
                 snapshot_name = f"{SNAPSHOT_NAME_PREFIX}-{pvc_name}"
                 restore_calls.append(
                     mock.call(snapshot_name, pvc_name, STATEFULSET_NAME,
-                              path=app.inst_path))
+                              path=app.inst_path, update_app_id=app.id))
 
             # Both the restore loop and the scale-up now use the same
             # provisioned-controller count.
@@ -3780,12 +4109,45 @@ class OpenstackAppAnsibleDeliveryTest(base.TestCase):
         with mock.patch.object(self.lifecycle,
                                '_prune_previous_ansible') as mock_prune, \
                 mock.patch.object(self.lifecycle,
-                                  '_post_update_image_actions') as mock_img:
+                                  '_post_update_image_actions') as mock_img, \
+                mock.patch.object(self.lifecycle,
+                                  '_delete_maridb_pvc_snapshots_if_exists'):
             self.lifecycle.post_apply_manifest(
                 app, self._manifest_hook_info(applied=True))
 
         mock_prune.assert_called_once_with(app)
         mock_img.assert_called_once_with(app)
+
+    def test_post_apply_manifest_deletes_snapshots_on_success(self):
+        """post_apply never runs on an update, so the manifest hook deletes
+        the pre-update MariaDB snapshots once the update has succeeded."""
+        app = self._deploy('1.0-1')
+
+        with mock.patch.object(self.lifecycle, '_prune_previous_ansible'), \
+                mock.patch.object(self.lifecycle,
+                                  '_post_update_image_actions'), \
+                mock.patch.object(
+                    self.lifecycle,
+                    '_delete_maridb_pvc_snapshots_if_exists') as mock_delete:
+            self.lifecycle.post_apply_manifest(
+                app, self._manifest_hook_info(applied=True))
+
+        mock_delete.assert_called_once_with()
+
+    def test_post_apply_manifest_keeps_snapshots_on_failure(self):
+        """A failed update keeps its snapshots for the recovery."""
+        app = self._deploy('1.0-1')
+
+        with mock.patch.object(self.lifecycle, '_prune_previous_ansible'), \
+                mock.patch.object(self.lifecycle,
+                                  '_post_update_image_actions'), \
+                mock.patch.object(
+                    self.lifecycle,
+                    '_delete_maridb_pvc_snapshots_if_exists') as mock_delete:
+            self.lifecycle.post_apply_manifest(
+                app, self._manifest_hook_info(applied=False))
+
+        mock_delete.assert_not_called()
 
     def test_post_apply_manifest_does_not_prune_on_failure(self):
         """Unlike post_apply, this hook also fires when the manifest failed;
@@ -3809,7 +4171,9 @@ class OpenstackAppAnsibleDeliveryTest(base.TestCase):
         with mock.patch.object(self.lifecycle, '_prune_previous_ansible',
                                side_effect=OSError('boom')), \
                 mock.patch.object(self.lifecycle,
-                                  '_post_update_image_actions'):
+                                  '_post_update_image_actions'), \
+                mock.patch.object(self.lifecycle,
+                                  '_delete_maridb_pvc_snapshots_if_exists'):
             # Must not raise.
             self.lifecycle.post_apply_manifest(
                 app, self._manifest_hook_info(applied=True))

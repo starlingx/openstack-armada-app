@@ -520,6 +520,14 @@ storage_conf:
     - "netapp-nfs"
     - "netapp-iscsi"
     - "netapp-fc"
+  # Seconds the pre-update MariaDB PVC snapshots may take to become
+  # readyToUse before the update fails; 0 skips the wait. It also limits
+  # each delete of a MariaDB snapshot (with 0, the default). The plugin reads
+  # this key from the user overrides only and otherwise uses its own default
+  # (MARIADB_SNAPSHOT_READY_TIMEOUT), so this value is for reference: change
+  # it with a user override.
+  pre_update_snapshot:
+    ready_timeout: 300
 secrets:
   identity:
     admin: keystone-admin-user

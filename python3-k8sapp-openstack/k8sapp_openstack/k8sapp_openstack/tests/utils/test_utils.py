@@ -6,6 +6,7 @@
 
 import contextlib
 from http import HTTPStatus
+import json
 import os
 import subprocess
 import tempfile
@@ -23,6 +24,20 @@ import yaml
 
 from k8sapp_openstack import utils as app_utils
 from k8sapp_openstack.common import constants as app_constants
+
+
+def _snapshot_json(app_id=None, version='2.0-0'):
+    """kubectl get -o json output of a MariaDB pre-update snapshot."""
+    metadata = {'name': 'test-snapshot',
+                'creationTimestamp': '2026-12-16T02:53:21Z'}
+    if app_id is not None:
+        metadata['annotations'] = {
+            app_constants.MARIADB_SNAPSHOT_UPDATE_APP_ID_ANNOTATION:
+                str(app_id),
+            app_constants.MARIADB_SNAPSHOT_UPDATE_APP_VERSION_ANNOTATION:
+                version,
+        }
+    return json.dumps({'metadata': metadata})
 
 
 class UtilsTest(dbbase.ControllerHostTestCase):
@@ -510,10 +525,11 @@ class UtilsTest(dbbase.ControllerHostTestCase):
         statefulset_name = "test-sts"
         path = "/tmp"
         mock_send_cmd.side_effect = [
-            None, None, "10Gi test-storage-class", None, None
+            _snapshot_json(7), None, "10Gi test-storage-class", None, None
         ]
         result = app_utils.restore_pvc_snapshot(
-            snapshot_name, pvc_name, statefulset_name, path)
+            snapshot_name, pvc_name, statefulset_name, path,
+            update_app_id=7)
         # A successful restore returns RESTORED so the caller knows to scale up.
         self.assertEqual(result, app_constants.RestoreResult.RESTORED)
         mock_send_cmd.assert_any_call([
@@ -544,7 +560,7 @@ class UtilsTest(dbbase.ControllerHostTestCase):
         # The snapshot-exists check fails.
         mock_send_cmd.side_effect = Exception("snapshot not found")
         result = app_utils.restore_pvc_snapshot(
-            "missing-snap", "test-pvc", "test-sts", "/tmp")
+            "missing-snap", "test-pvc", "test-sts", "/tmp", update_app_id=7)
         self.assertEqual(result, app_constants.RestoreResult.NOT_FOUND)
         # No scale-to-0 (or any other command) beyond the existence check.
         scale_cmds = [
@@ -560,9 +576,10 @@ class UtilsTest(dbbase.ControllerHostTestCase):
         """If the snapshot exists (scale-to-0 done) but a later step fails,
         it returns FAILED_AFTER_SCALEDOWN so the caller still scales back up."""
         # 1) existence check OK, 2) scale-to-0 OK, 3) get-pvc raises.
-        mock_send_cmd.side_effect = [None, None, Exception("get pvc failed")]
+        mock_send_cmd.side_effect = [
+            _snapshot_json(7), None, Exception("get pvc failed")]
         result = app_utils.restore_pvc_snapshot(
-            "test-snap", "test-pvc", "test-sts", "/tmp")
+            "test-snap", "test-pvc", "test-sts", "/tmp", update_app_id=7)
         self.assertEqual(
             result, app_constants.RestoreResult.FAILED_AFTER_SCALEDOWN)
         # The StatefulSet was scaled to 0 before the failure.
@@ -610,15 +627,108 @@ class UtilsTest(dbbase.ControllerHostTestCase):
         ])
 
     @mock.patch('k8sapp_openstack.utils.send_cmd_read_response')
-    def test_delete_snapshot(self, mock_send_cmd):
-        """Test delete_snapshot deletes the snapshot correctly."""
-        snapshot_name = "test-snapshot"
-        app_utils.delete_snapshot(snapshot_name)
+    def test_restore_pvc_snapshot_other_update_not_restored(
+            self, mock_send_cmd):
+        """A snapshot taken by another update (another app id) or by code
+        that did not annotate it is not restored: NOT_FOUND, and nothing but
+        the lookup is run, so MariaDB is left untouched."""
+        for snapshot in (_snapshot_json(6), _snapshot_json(None)):
+            mock_send_cmd.reset_mock()
+            mock_send_cmd.side_effect = [snapshot]
+            result = app_utils.restore_pvc_snapshot(
+                "test-snap", "test-pvc", "test-sts", "/tmp",
+                update_app_id=7)
+            self.assertEqual(result, app_constants.RestoreResult.NOT_FOUND)
+            mock_send_cmd.assert_called_once_with([
+                "kubectl", "--kubeconfig", mock.ANY,
+                "-n", mock.ANY,
+                "get", "volumesnapshots.snapshot.storage.k8s.io",
+                "test-snap", "-o", "json"
+            ], log=False)
+
+    @mock.patch('os.remove')
+    @mock.patch('k8sapp_openstack.utils.send_cmd_read_response')
+    @mock.patch('builtins.open', new_callable=mock.mock_open)
+    @mock.patch('json.dump')
+    def test_create_pvc_snapshot_annotations(self, mock_json_dump, mock_open,
+                                             mock_send_cmd, mock_os_remove):
+        """The annotations are written to the VolumeSnapshot metadata and a
+        successful create returns True."""
+        annotations = {
+            app_constants.MARIADB_SNAPSHOT_UPDATE_APP_ID_ANNOTATION: '7'}
+        self.assertTrue(app_utils.create_pvc_snapshot(
+            "test-snapshot", "test-pvc", "test-class", "/tmp",
+            annotations=annotations))
+        snapshot_dict = mock_json_dump.call_args_list[-1][0][0]
+        self.assertEqual(snapshot_dict['metadata']['annotations'],
+                         annotations)
+
+    @mock.patch('k8sapp_openstack.utils.check_and_create_rook_ceph_snapshot_class')
+    @mock.patch('k8sapp_openstack.utils.send_cmd_read_response',
+                side_effect=subprocess.CalledProcessError(1, 'kubectl'))
+    @mock.patch('builtins.open', new_callable=mock.mock_open)
+    @mock.patch('json.dump')
+    def test_create_pvc_snapshot_failure_returns_false(self, *_):
+        """A failed create (e.g. AlreadyExists) returns False instead of only
+        logging, so the caller can fail the update."""
+        self.assertFalse(app_utils.create_pvc_snapshot(
+            "test-snapshot", "test-pvc", "test-class", "/tmp"))
+
+    @mock.patch('k8sapp_openstack.utils.send_cmd_read_response')
+    def test_wait_for_snapshot_ready(self, mock_send_cmd):
+        self.assertTrue(app_utils.wait_for_snapshot_ready("test-snap", 120))
         mock_send_cmd.assert_called_once_with([
             "kubectl", "--kubeconfig", mock.ANY,
             "-n", mock.ANY,
-            "delete", "volumesnapshots.snapshot.storage.k8s.io", snapshot_name
-        ])
+            "wait", "--for=jsonpath={.status.readyToUse}=true",
+            "volumesnapshots.snapshot.storage.k8s.io/test-snap",
+            "--timeout=120s"
+        ], timeout=150)
+
+    @mock.patch('k8sapp_openstack.utils.send_cmd_read_response',
+                side_effect=subprocess.CalledProcessError(1, 'kubectl'))
+    def test_wait_for_snapshot_ready_timeout(self, _):
+        self.assertFalse(app_utils.wait_for_snapshot_ready("test-snap", 120))
+
+    @mock.patch('k8sapp_openstack.utils.send_cmd_read_response',
+                side_effect=subprocess.CalledProcessError(1, 'kubectl'))
+    def test_delete_snapshot_failure_returns_false(self, _):
+        self.assertFalse(app_utils.delete_snapshot("test-snap",
+                                                   ignore_not_found=True))
+
+    @mock.patch('k8sapp_openstack.utils.send_cmd_read_response')
+    def test_delete_snapshot(self, mock_send_cmd):
+        """Test delete_snapshot deletes the snapshot correctly, waiting at
+        most the default snapshot timeout."""
+        snapshot_name = "test-snapshot"
+        self.assertTrue(app_utils.delete_snapshot(snapshot_name))
+        timeout = app_constants.MARIADB_SNAPSHOT_READY_TIMEOUT
+        mock_send_cmd.assert_called_once_with([
+            "kubectl", "--kubeconfig", mock.ANY,
+            "-n", mock.ANY,
+            "delete", f"--timeout={timeout}s",
+            "volumesnapshots.snapshot.storage.k8s.io", snapshot_name
+        ], timeout=timeout + app_constants.KUBECTL_WAIT_TIMEOUT_MARGIN)
+
+    @mock.patch('k8sapp_openstack.utils.send_cmd_read_response')
+    def test_delete_snapshot_timeout(self, mock_send_cmd):
+        """The given timeout limits kubectl and the subprocess."""
+        self.assertTrue(app_utils.delete_snapshot(
+            "test-snap", ignore_not_found=True, timeout=600))
+        mock_send_cmd.assert_called_once_with([
+            "kubectl", "--kubeconfig", mock.ANY,
+            "-n", mock.ANY,
+            "delete", "--ignore-not-found", "--timeout=600s",
+            "volumesnapshots.snapshot.storage.k8s.io", "test-snap"
+        ], timeout=630)
+
+    @mock.patch('k8sapp_openstack.utils.send_cmd_read_response',
+                side_effect=subprocess.TimeoutExpired('kubectl', 330))
+    def test_delete_snapshot_hung_kubectl_returns_false(self, _):
+        """A kubectl that does not end in time returns False, so the
+        update fails instead of hanging."""
+        self.assertFalse(app_utils.delete_snapshot("test-snap",
+                                                   ignore_not_found=True))
 
     @mock.patch('k8sapp_openstack.utils.get_pvc_storageclass')
     @mock.patch('k8sapp_openstack.utils.send_cmd_read_response')

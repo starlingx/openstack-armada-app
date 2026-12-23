@@ -12,6 +12,7 @@ from k8sapp_openstack.common import constants as app_constants
 from k8sapp_openstack.helm import openstack
 from k8sapp_openstack.utils import _get_value_from_application
 from k8sapp_openstack.utils import get_hosts_uuids
+from k8sapp_openstack.utils import is_nova_ephemeral_ceph_enabled
 
 
 class MasakariHelm(openstack.OpenstackBaseHelm):
@@ -83,8 +84,18 @@ class MasakariHelm(openstack.OpenstackBaseHelm):
                 'DEFAULT': {
                     'masakari_api_listen': '::',
                 },
+                'host_failure': self._get_host_failure_overrides(),
             },
         }
+
+    def _get_host_failure_overrides(self):
+        # The evacuation disk limit is only for local (host-path) instance
+        # disks. Use the same checks the nova chart uses to pick its backend.
+        if (is_nova_ephemeral_ceph_enabled() or
+                self._resolve_nova_pvc_overrides() or
+                self._get_instances_nfs_shares_config()):
+            return {'max_evacuate_local_image_disk_gb': 0}
+        return {}
 
     def _get_pod_overrides(self):
         return {

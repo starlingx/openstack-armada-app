@@ -661,6 +661,12 @@ conf:
       # pod network; the api's host-registration call to Nova then fails. Other
       # OpenStack services use the internal endpoint for the same reason.
       nova_catalog_admin_info: compute:nova:internalURL
+      # An evacuated image-backed VM is rebuilt from its image, and when the
+      # new host has no copy nova downloads it first. That took about 5 min
+      # for a 55 GiB image on a Standard lab, so wait twice that before the
+      # evacuation counts as failed. With the default 90 s the retry started
+      # a second rebuild of a VM nova was still rebuilding.
+      wait_period_after_evacuation: 600
     keystone_authtoken:
       auth_type: password
       service_type: instance-ha
@@ -683,14 +689,28 @@ conf:
       api_paste_config: /etc/masakari/api-paste.ini
     # Recover every instance on a segment host, not only HA-tagged ones:
     # evacuate_all_instances on a host failure and process_all_instances on
-    # an instance failure, so no HA_Enabled metadata is needed. An instance
-    # failure still honours the auto recovery opt-out below. Which host
+    # an instance failure, so no HA_Enabled metadata is needed. Both still
+    # honour the auto recovery opt-out below. Which host
     # failures Masakari owns versus NFV-VIM is decided at the detection
     # source (the host-monitor gate, Story 2011913), not here.
     host_failure:
-      # TODO(Story 2011913): honour the auto recovery opt-out and the local
-      # disk size limit on evacuation before the host monitor is turned on.
       evacuate_all_instances: true
+      # Leave an instance whose flavor or image sets auto recovery off on
+      # the failed host, as NFV-VIM does.
+      recovery_flavor_extra_spec: "sw:wrs:auto_recovery"
+      recovery_image_property: sw_wrs_auto_recovery
+      # Leave an image-backed instance with a root disk over this size on
+      # the failed host when nova keeps instance disks on the host
+      # (host-path), as NFV-VIM does with its max_evacuate_local_image_disk_gb
+      # (60 GB). The plugin sets this to 0 when the nova ephemeral backend is
+      # ceph, nfs or pvc, where the disk survives the evacuation. NFV-VIM
+      # only knows the remote-storage host label, so on those backends it
+      # still applies the limit; that difference is on purpose.
+      max_evacuate_local_image_disk_gb: 60
+      # Set a running instance that opted out to error, so nova doesn't
+      # start it again when the host boots (resume_guests_state_on_host_boot).
+      # One over the disk limit keeps its state and nova starts it there.
+      reset_left_instances_to_error: true
       # Start the evacuation as soon as nova shows the host's compute service
       # down instead of always sleeping wait_period_after_service_update.
       # NFV-VIM forces a failed host down, so that is usually at once.

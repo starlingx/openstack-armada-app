@@ -1026,24 +1026,20 @@ class NovaHelm(openstack.OpenstackBaseHelm):
         Check whether multipath should be enabled.
 
         This method verifies whether iSCSI and/or Fibre Channel (FC)
-        storage backends are available and enabled. ESB backends are
-        checked first; if any active ESB entry declares protocol: iscsi
-        or protocol: fcp, multipath is enabled immediately. Otherwise
-        falls back to checking the strict NetApp iSCSI/FC backends.
+        storage backends are configured. ESB backends are checked
+        first; if any ESB entry declares protocol: iscsi or protocol:
+        fcp, multipath is enabled immediately. Otherwise, it falls
+        back to checking the enabled strict NetApp iSCSI/FC backends.
 
         Returns:
-            bool: True if at least one iSCSI or FC backend is active.
+            bool: True if at least one iSCSI or FC backend is found.
                   False if no compatible backend is found.
         """
-        # Check ESB backends first
-        backends_conf = get_backends_conf()
-        for entry in backends_conf.values():
-            if entry.get('protocol', '') in app_constants.MULTIPATH_PROTOCOLS:
-                return True
+        if self._supports_multipath(
+                entry.get('protocol') for entry in get_backends_conf().values()):
+            return True
 
-        # Fall back to strict NetApp backends
-        backends = check_netapp_backends()
-        self._iscsi_enabled = backends.get("netapp-iscsi", False)
-        self._fc_enabled = backends.get("netapp-fc", False)
-
-        return self._iscsi_enabled or self._fc_enabled
+        return self._supports_multipath(
+            app_constants.STRICT_BACKEND_TO_PROTOCOL.get(name)
+            for name, enabled in check_netapp_backends().items() if enabled
+        )

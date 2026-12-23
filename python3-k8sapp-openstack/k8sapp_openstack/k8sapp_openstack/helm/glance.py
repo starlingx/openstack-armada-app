@@ -76,6 +76,7 @@ class GlanceHelm(openstack.OpenstackBaseHelm):
         if self._backend == app_constants.GLANCE_BACKEND_CINDER:
             cinder_default = self._get_cinder_default_backend()
             self._cinder_default_backend = cinder_default
+            self._cinder_protocol = get_backend_protocol(cinder_default) if cinder_default else None
             self._cinder_uses_ceph = cinder_default in [
                 app_constants.CEPH_BACKEND_NAME,
                 app_constants.CEPH_ROOK_BACKEND_NAME
@@ -89,6 +90,7 @@ class GlanceHelm(openstack.OpenstackBaseHelm):
                 )
         else:
             self._cinder_default_backend = None
+            self._cinder_protocol = None
             self._cinder_uses_ceph = False
 
         LOG.info(f"Glance available backends: {self._available_backends}")
@@ -214,15 +216,14 @@ class GlanceHelm(openstack.OpenstackBaseHelm):
 
             # Host networking is only needed to reach the host iSCSI/FC
             # stack, so it stays SAN-only.
-            protocol = get_backend_protocol(self._cinder_default_backend)
-            if protocol is None:
+            if self._cinder_protocol is None:
                 LOG.warning(
                     f"Could not resolve protocol for backend "
                     f"'{self._cinder_default_backend}', skipping "
                     f"hostNetwork config"
                 )
             else:
-                pod_config = self._get_protocol_pod_config({protocol})
+                pod_config = self._get_protocol_pod_config({self._cinder_protocol})
                 if pod_config['use_host_network']:
                     overrides['useHostNetwork'] = {
                         'api': True
@@ -377,6 +378,10 @@ class GlanceHelm(openstack.OpenstackBaseHelm):
                 }
             }
         }
+
+        # Use the default Cinder backend to determine multipath support.
+        if self._supports_multipath({self._cinder_protocol}):
+            conf['glance']['cinder']['cinder_use_multipath'] = True
 
         if ceph_backend or (self._cinder_uses_ceph and not self._rook_ceph):
             conf['ceph'] = self._get_ceph_overrides()

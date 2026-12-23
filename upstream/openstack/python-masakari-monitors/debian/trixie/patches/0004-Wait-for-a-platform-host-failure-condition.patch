@@ -1,0 +1,416 @@
+From f7ffbaedc39b5bbd2db7bd27b8e10dce07db280d Mon Sep 17 00:00:00 2001
+From: Sridhar Kumar Ettkepalli <SridharKumar.Ettkepalli@windriver.com>
+Date: Thu, 19 Nov 2026 23:47:27 -0500
+Subject: [PATCH] Wait for a platform host failure condition
+
+The Kubernetes host monitor reports every node that goes NotReady as a
+failed host, including a host whose kubelet alone stopped and a host
+the platform reboots for a planned lock or unlock.
+
+Add [kubernetes] host_failure_condition. When set, a NotReady node is
+reported only while that node condition is True and its heartbeat is
+newer than host_failure_condition_max_age (360 s by default). A node
+whose condition is False, missing or stale is not reported and is
+checked again on every poll, so it is reported as soon as the platform
+declares it failed. With the option set, a NotReady node that this
+monitor has no status for yet, for example one that was already down
+when the monitor started, is reported once the condition is True. A
+missing or stale condition is logged as a warning once per outage. A
+notification that did not get through is not sent again once the
+condition is no longer True. Unset by default, which keeps the upstream
+behaviour.
+
+Relates-to: https://review.opendev.org/c/openstack/masakari-monitors/+/1016328
+Signed-off-by: Sridhar Kumar Ettkepalli <SridharKumar.Ettkepalli@windriver.com>
+---
+ masakarimonitors/conf/kubernetes.py           |  16 ++
+ .../hostmonitor/kubernetes_check/manager.py   |  62 ++++-
+ .../kubernetes_check/test_manager.py          | 237 ++++++++++++++++++
+ 3 files changed, 311 insertions(+), 4 deletions(-)
+
+diff --git a/masakarimonitors/conf/kubernetes.py b/masakarimonitors/conf/kubernetes.py
+index bee7a71f2..83d70a0fb 100644
+--- a/masakarimonitors/conf/kubernetes.py
++++ b/masakarimonitors/conf/kubernetes.py
+@@ -29,6 +29,22 @@ monitoring_node_labels = "monitoring=true,compute-node=enabled,..."
+                min=1,
+                help='''
+ Seconds to wait for each attempt of the Kubernetes API node list.
++'''),
++    cfg.StrOpt('host_failure_condition',
++               default='',
++               help='''
++Node condition through which the platform reports a host failure. When set, a
++NotReady node is reported only while this condition is True and fresh, and is
++checked again on every poll until then. A node whose condition is False,
++missing or stale is not reported, so a kubelet-only failure or a planned
++reboot is not recovered. Empty, the default, reports every NotReady node.
++'''),
++    cfg.IntOpt('host_failure_condition_max_age',
++               default=360,
++               min=1,
++               help='''
++Seconds after its last heartbeat that the host_failure_condition is still
++trusted. Set it to a few times the interval the platform refreshes it at.
+ '''),
+     cfg.BoolOpt('restore_recovered_hosts',
+                 default=False,
+diff --git a/masakarimonitors/hostmonitor/kubernetes_check/manager.py b/masakarimonitors/hostmonitor/kubernetes_check/manager.py
+index db68447a6..a38fab8cc 100644
+--- a/masakarimonitors/hostmonitor/kubernetes_check/manager.py
++++ b/masakarimonitors/hostmonitor/kubernetes_check/manager.py
+@@ -49,6 +49,11 @@ class KubernetesCheck(driver.DriverBase):
+         # Hosts to check for a maintenance flag left by a past recovery:
+         # every node once at start, then each node after it goes down.
+         self.restore_pending = None
++        # Each node's host_failure_condition on the last update: True, False,
++        # or None when it is missing or stale.
++        self.host_failed = {}
++        # NotReady hosts not reported yet, with the condition last logged.
++        self.held = {}
+         self.running = False
+ 
+         config.load_incluster_config()
+@@ -73,9 +78,13 @@ class KubernetesCheck(driver.DriverBase):
+             self.restore_pending = set(current_nodes)
+         else:
+             self.restore_pending &= current_nodes
++        self.host_failed = {}
++        self.held = {node: failed for node, failed in self.held.items()
++                     if node in current_nodes}
+ 
+         for host in node_list:
+             hostname = host.metadata.name
++            self.host_failed[hostname] = self._host_failure_condition(host)
+ 
+             for condition in host.status.conditions:
+                 if condition.type != "Ready":
+@@ -138,10 +147,16 @@ class KubernetesCheck(driver.DriverBase):
+ 
+             if is_host_alive:
+                 self.notify_pending.discard(host)
+-            elif host in self.notify_pending:
+-                # Already found down; send again.
+-                self._notify(host, is_host_alive)
+-            elif self.last_status.get(host):
++                self.held.pop(host, None)
++            # With the option set, a NotReady host this monitor has no status
++            # for yet (e.g. one already down at start) goes to the condition
++            # check. A reported host stores False, so it is not sent again.
++            elif (host in self.notify_pending or
++                  self.last_status.get(
++                      host, bool(CONF.kubernetes.host_failure_condition))):
++                if not self._failure_confirmed(host):
++                    # Keep last_status, so it is checked again next poll.
++                    continue
+                 self._notify(host, is_host_alive)
+ 
+             self.last_status[host] = is_host_alive
+@@ -160,6 +175,45 @@ class KubernetesCheck(driver.DriverBase):
+             return False
+         return all(status == "True" for status in health_history)
+ 
++    @staticmethod
++    def _host_failure_condition(node):
++        """Return the node's host_failure_condition, or None if unknown."""
++        name = CONF.kubernetes.host_failure_condition
++        if not name:
++            return None
++        status = getattr(node, "status", None)
++        for cond in getattr(status, "conditions", None) or []:
++            if cond.type != name:
++                continue
++            heartbeat = cond.last_heartbeat_time
++            if heartbeat is None:
++                return None
++            age = timeutils.utcnow(with_timezone=True) - heartbeat
++            if (age.total_seconds() >
++                    CONF.kubernetes.host_failure_condition_max_age):
++                return None
++            return {"True": True, "False": False}.get(cond.status)
++        return None
++
++    def _failure_confirmed(self, host):
++        """True if a NotReady host is to be reported to Masakari."""
++        name = CONF.kubernetes.host_failure_condition
++        if not name:
++            return True
++        failed = self.host_failed.get(host)
++        if failed:
++            self.held.pop(host, None)
++            return True
++        if host not in self.held or self.held[host] is not failed:
++            self.held[host] = failed
++            if failed is False:
++                LOG.info("Host %s is NotReady but its %s condition is not "
++                         "True; not reporting it yet.", host, name)
++            else:
++                LOG.warning("Host %s is NotReady and has no fresh %s "
++                            "condition; not reporting it.", host, name)
++        return False
++
+     def _notify(self, host, is_host_alive):
+         """Notify Masakari, keeping the host pending if the send fails."""
+         event = self._event(host, is_host_alive)
+diff --git a/masakarimonitors/tests/unit/hostmonitor/kubernetes_check/test_manager.py b/masakarimonitors/tests/unit/hostmonitor/kubernetes_check/test_manager.py
+index b594d8c69..6eb76889a 100644
+--- a/masakarimonitors/tests/unit/hostmonitor/kubernetes_check/test_manager.py
++++ b/masakarimonitors/tests/unit/hostmonitor/kubernetes_check/test_manager.py
+@@ -12,6 +12,7 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ from collections import deque
++import datetime
+ from unittest import mock
+ 
+ from kubernetes import client
+@@ -22,6 +23,7 @@ from kubernetes.client import V1NodeStatus
+ from kubernetes.client import V1ObjectMeta
+ from kubernetes import config
+ 
++from openstack import exceptions
+ from oslo_config import fixture as fixture_config
+ 
+ import testtools
+@@ -359,3 +361,238 @@ class TestRestoreRecoveredHosts(testtools.TestCase):
+                                return_value=nodes):
+             self.host_monitor.update_monitoring_data()
+         self.assertEqual({"node01"}, self.host_monitor.restore_pending)
++
++
++class TestHostFailureCondition(testtools.TestCase):
++
++    @mock.patch.object(config, 'load_incluster_config')
++    @mock.patch.object(client, 'CoreV1Api')
++    def setUp(self, mock_core_v1_api, mock_load_incluster_config):
++        super().setUp()
++        self.CONF = self.useFixture(fixture_config.Config()).conf
++        self.CONF.set_override('host_failure_condition', 'HostFailed',
++                               'kubernetes')
++        self.host_monitor = manager.KubernetesCheck()
++        self.host_monitor.hostname = "node00"
++        self.host_monitor.monitoring_samples = 1
++        self.host_monitor.last_status = {"node01": True}
++        self.host_monitor.monitoring_data = {
++            "node01": deque(['Unknown'], maxlen=1)}
++        self.now = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
++        patcher = mock.patch.object(manager.timeutils, 'utcnow',
++                                    return_value=self.now)
++        patcher.start()
++        self.addCleanup(patcher.stop)
++
++    def _node(self, status=None, age=0, name="node01", ready="Unknown"):
++        conditions = [V1NodeCondition(status=ready, type="Ready")]
++        if status is not None:
++            conditions.append(V1NodeCondition(
++                status=status, type="HostFailed",
++                last_heartbeat_time=self.now - datetime.timedelta(
++                    seconds=age)))
++        return V1Node(metadata=V1ObjectMeta(name=name),
++                      status=V1NodeStatus(conditions=conditions))
++
++    def _update(self, *nodes):
++        with mock.patch.object(self.host_monitor.kube_client, 'list_node',
++                               return_value=V1NodeList(items=list(nodes))):
++            self.host_monitor.update_monitoring_data()
++
++    def test_reads_condition(self):
++        self._update(self._node("True", name="node01"),
++                     self._node("False", name="node02"),
++                     self._node("True", age=361, name="node03"),
++                     self._node(name="node04"),
++                     self._node("Unknown", name="node05"))
++        self.assertEqual({"node01": True, "node02": False, "node03": None,
++                          "node04": None, "node05": None},
++                         self.host_monitor.host_failed)
++
++    def test_not_read_when_unset(self):
++        self.CONF.clear_override('host_failure_condition', 'kubernetes')
++        self._update(self._node("True"))
++        self.assertEqual({"node01": None}, self.host_monitor.host_failed)
++
++    @mock.patch.object(masakari.SendNotification, 'send_notification',
++                       return_value=True)
++    def test_reports_failed_host(self, mock_send):
++        self.host_monitor.host_failed = {"node01": True}
++        self.host_monitor.poll_hosts()
++        self.host_monitor.poll_hosts()
++        mock_send.assert_called_once()
++
++    @mock.patch.object(masakari.SendNotification, 'send_notification',
++                       return_value=True)
++    def test_holds_host_until_condition_is_true(self, mock_send):
++        self.host_monitor.host_failed = {"node01": False}
++        self.host_monitor.poll_hosts()
++        mock_send.assert_not_called()
++        self.assertTrue(self.host_monitor.last_status["node01"])
++
++        self.host_monitor.host_failed = {"node01": True}
++        self.host_monitor.poll_hosts()
++        mock_send.assert_called_once()
++
++    @mock.patch.object(manager.LOG, 'warning')
++    @mock.patch.object(masakari.SendNotification, 'send_notification')
++    def test_holds_host_without_fresh_condition(self, mock_send, mock_warn):
++        self.host_monitor.host_failed = {"node01": None}
++        self.host_monitor.poll_hosts()
++        self.host_monitor.poll_hosts()
++        mock_send.assert_not_called()
++        mock_warn.assert_called_once()
++
++    @mock.patch.object(masakari.SendNotification, 'send_notification')
++    def test_stops_resending_when_condition_clears(self, mock_send):
++        self.host_monitor.notify_pending = {"node01"}
++        self.host_monitor.host_failed = {"node01": False}
++        self.host_monitor.poll_hosts()
++        mock_send.assert_not_called()
++        self.assertEqual({"node01"}, self.host_monitor.notify_pending)
++
++    @mock.patch.object(masakari.SendNotification, 'send_notification')
++    def test_held_host_is_forgotten_when_ready(self, mock_send):
++        self.host_monitor.host_failed = {"node01": False}
++        self.host_monitor.poll_hosts()
++        self.assertIn("node01", self.host_monitor.held)
++
++        self.host_monitor.monitoring_data = {
++            "node01": deque(['True'], maxlen=1)}
++        self.host_monitor.poll_hosts()
++        self.assertEqual({}, self.host_monitor.held)
++
++    def test_update_prunes_removed_nodes_from_held(self):
++        self.host_monitor.held = {"node01": False, "node02": None}
++        self._update(self._node("False"))
++        self.assertEqual({"node01": False}, self.host_monitor.held)
++
++    def _fresh_pod(self):
++        """Start a monitor that has seen no node yet (a pod restart)."""
++        with mock.patch.object(config, 'load_incluster_config'), \
++                mock.patch.object(client, 'CoreV1Api'):
++            self.host_monitor = manager.KubernetesCheck()
++        self.host_monitor.hostname = "node00"
++        self.host_monitor.monitoring_samples = 1
++
++    def _poll(self, failed, ready="Unknown"):
++        """One poll with the own node first and node01 as the judged host."""
++        with mock.patch.object(self.host_monitor.kube_client, 'list_node',
++                               return_value=V1NodeList(items=[
++                                   self._node("False", name="node00",
++                                              ready="True"),
++                                   self._node(failed, ready=ready)])):
++            self.host_monitor.update_monitoring_data()
++        self.host_monitor.poll_hosts()
++
++    @mock.patch.object(masakari.SendNotification, 'send_notification',
++                       return_value=True)
++    def test_reports_host_already_down_at_start(self, mock_send):
++        self._fresh_pod()
++        self._poll("True")
++        mock_send.assert_called_once()
++        self.assertEqual("node01", mock_send.call_args[0][2][
++            'notification']['hostname'])
++
++    @mock.patch.object(masakari.SendNotification, 'send_notification',
++                       return_value=True)
++    def test_no_repeat_after_report_of_host_down_at_start(self, mock_send):
++        self._fresh_pod()
++        for _ in range(3):
++            self._poll("True")
++        mock_send.assert_called_once()
++
++    @mock.patch.object(masakari.SendNotification, 'send_notification',
++                       return_value=True)
++    def test_reports_when_condition_turns_true_without_ready_change(
++            self, mock_send):
++        # Whole-site power loss: every node is NotReady from the first poll.
++        self._fresh_pod()
++        for failed in ("False", "False", "True", "True"):
++            self._poll(failed)
++        mock_send.assert_called_once()
++
++    @mock.patch.object(masakari.SendNotification, 'send_notification',
++                       return_value=True)
++    def test_holds_host_down_at_start_without_true_condition(self,
++                                                             mock_send):
++        self._fresh_pod()
++        for failed in ("False", None):
++            self._poll(failed)
++        mock_send.assert_not_called()
++        self.assertNotIn("node01", self.host_monitor.last_status)
++
++    @mock.patch.object(masakari.SendNotification, 'send_notification',
++                       return_value=True)
++    def test_condition_true_again_after_report_is_not_repeated(self,
++                                                               mock_send):
++        self._fresh_pod()
++        for failed in ("True", "False", "True"):
++            self._poll(failed)
++        mock_send.assert_called_once()
++
++    @mock.patch.object(masakari.SendNotification, 'send_notification',
++                       return_value=True)
++    def test_reports_again_after_host_was_ready(self, mock_send):
++        self._fresh_pod()
++        for ready in ("Unknown", "True", "Unknown"):
++            self._poll("True", ready=ready)
++        self.assertEqual(2, mock_send.call_count)
++
++    @mock.patch.object(masakari.SendNotification, 'send_notification',
++                       return_value=True)
++    def test_ready_host_is_not_reported(self, mock_send):
++        self._fresh_pod()
++        self._poll("True", ready="True")
++        mock_send.assert_not_called()
++
++    @mock.patch.object(masakari.SendNotification, 'send_notification',
++                       return_value=False)
++    def test_failed_send_of_host_down_at_start_is_resent(self, mock_send):
++        self._fresh_pod()
++        for _ in range(2):
++            self._poll("True")
++        self.assertEqual(2, mock_send.call_count)
++        self.assertEqual({"node01"}, self.host_monitor.notify_pending)
++
++    @mock.patch.object(masakari.SendNotification, 'send_notification',
++                       return_value=True)
++    def test_host_down_at_start_is_not_reported_without_option(self,
++                                                               mock_send):
++        self.CONF.set_override('host_failure_condition', '', 'kubernetes')
++        self._fresh_pod()
++        for _ in range(2):
++            self._poll("True")
++        mock_send.assert_not_called()
++
++    @mock.patch.object(masakari.SendNotification, 'masakari_client',
++                       new_callable=mock.PropertyMock)
++    def test_duplicate_conflict_counts_as_delivered(self, mock_client):
++        response = mock.Mock(status_code=409, headers={})
++        response.json.return_value = {}
++        mock_client.return_value.create_notification.side_effect = (
++            exceptions.HttpException(response=response))
++        self._fresh_pod()
++        for _ in range(3):
++            self._poll("True")
++        mock_client.return_value.create_notification.assert_called_once()
++        self.assertEqual(set(), self.host_monitor.notify_pending)
++
++    @mock.patch.object(masakari.SendNotification, 'masakari_client',
++                       new_callable=mock.PropertyMock)
++    def test_restart_between_two_true_periods_reports_once_more(
++            self, mock_client):
++        response = mock.Mock(status_code=409, headers={})
++        response.json.return_value = {}
++        create = mock_client.return_value.create_notification
++        create.side_effect = [
++            None, exceptions.HttpException(response=response)]
++        self._fresh_pod()
++        self._poll("True")
++        self.assertEqual(1, create.call_count)
++        # The monitor restarts while the host is still down and True.
++        self._fresh_pod()
++        for _ in range(3):
++            self._poll("True")
++        self.assertEqual(2, create.call_count)
++        self.assertEqual(set(), self.host_monitor.notify_pending)
+-- 
+2.34.1
+

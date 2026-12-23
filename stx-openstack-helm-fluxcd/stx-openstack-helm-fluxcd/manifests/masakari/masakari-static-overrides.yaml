@@ -732,6 +732,14 @@ conf:
       # Clear the maintenance flag Masakari leaves on a host it recovered,
       # so the host's next failure is not rejected with 409.
       restore_recovered_hosts: true
+      # NFV-VIM keeps this node condition True only while it holds the host
+      # failed. Without it every NotReady node is reported, including the
+      # unlock reboot and a host whose kubelet alone stopped.
+      host_failure_condition: PlatformHostFailed
+      # Seconds a heartbeat of that condition is trusted. NFV-VIM refreshes
+      # it every 120 s (host_state_condition_refresh_secs), so keep this at
+      # three times that or more; a stale condition holds the host.
+      host_failure_condition_max_age: 360
   masakari_sudoers: |
     Defaults secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin:/var/lib/openstack/bin"
     masakari-monitors ALL=(ALL:ALL) NOPASSWD: /var/lib/openstack/bin/privsep-helper
